@@ -1,0 +1,7 @@
+# 導入と検証の境界
+
+Windowsの利用者向け導入はソースをビルドせず、公開済み最新版の署名済み更新ZIP（`prunlet-update-<runtime>.zip`）を配置する。最新版の解決と取得は起動時自動更新と同じ条件で行う。R2の最新ポインタ（`latest/<runtime>.json`）の封筒をインストーラーに固定した公開鍵で検証し、製品・公式repository・runtime・固定のasset名・自分で組み立てたキーとの完全一致・上限を確かめ、その不変URLからリダイレクトなしで取得して長さとSHA-256を照合する（[署名付きマニフェスト](../distribution.md#署名付きマニフェスト)）。GitHubのAPI・Release・タグ・認証は使わない。`-Repository`は互換のために受け付けるが、公式以外はマニフェストと一致しないため止まる。展開前に固定のentry集合・リンクなし・サイズ上限、`package.json`の取得元・既定ブランチ・release commit・runtime・各hash/長さを照合し、展開後に実体hash・CLIとhookの同一性・PEのmachine・Authenticode（Valid・署名者・タイムスタンプ）を確認する。いずれかが不一致、またはマニフェストを取得・検証できなければ配置先・設定・タスク・登録へ書き込む前に止まる。`source-info.json`は起動時更新と同じ10項目（`downloadUrl`はR2の不変URL、`archiveSha256`はZIP全体）で記録し、次回以降の自動更新は、導入済み`source-info.json`のbytes（整形・改行）ではなく内容（commitと各hash）を基準に引き継ぐ。インストーラーは更新状態とstageを変更しない。開発クローン・ローカルビルドをlatest導入の代用にしない。設定の検証には`validate-config`を使い、設定読込とservice構築だけで走査・変更しない。共通指示の生成元は`integration/PRUNLET.md`で、配置済み共通指示の更新とソース変更は別の結果として扱う。
+
+インストーラーはGitHubの資格情報（GitHub CLIの認証・トークン）を受け付けず、使わない。照合を緩めるスイッチ・環境変数も持たない。マニフェストの拒否理由は固定の語彙（`signature-verification-failed`など）だけを利用者の言語で示し、取得した本文や鍵の値を表示しない。
+
+手動導入の`-UpdateManagedInstallation`は、Gitの祖先配下にある既存の管理済み配置を更新するための限定的なパス検査例外である。既存設定・取得元情報と全製品hashを照合し、Git追跡対象を含まず、Git除外または実効CodexHomeの正規CLI登録で所有を確認できる配置だけを扱う。作業先・更新バックアップ・ソース・Codex内部へのガードを維持し、既存の復元先を保持する。配置と移行の直前にも再確認するが、ディレクトリ実体の原子的固定は提供しない。登録guideは検証済み本文との改行差だけを許容し、旧更新stageは保全する。`-ExpectedCommitSha`は署名付きマニフェストが示す最新版のcommitとの一致を要求し、不一致なら導入を止める。詳細な条件は[連携手順](../integration.md#手動の設定準備)を参照する。
