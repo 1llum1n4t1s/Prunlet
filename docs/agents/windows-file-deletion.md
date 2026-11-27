@@ -9,3 +9,10 @@ Windowsのファイル・フォルダー・レジストリ削除は、配置済�
 Codexの`exec_command`が正式なsandbox権限要求に対応し、実効設定で要求が必要かつ許可される場合は、ファイル・フォルダーの実削除を初回から`sandbox_permissions: "require_escalated"`で申請する。要求が不要・未対応・禁止の場合は実効設定と正式な承認経路に従う。dry-runをゴミ箱アクセス許可の証拠にしない。
 
 Windowsの管理者起動はsandbox権限申請と区別する。許可済みの削除に管理者権限が必要なら、ホストの許可範囲で管理者CMDを起動し、同じCLI・設定を使って結果を確認する。UAC同意を代行せず、拒否・不明結果を迂回しない。再実行条件は[sandboxとゴミ箱へのアクセス](../integration.md#sandboxとゴミ箱へのアクセス)に従う。
+
+## 大文字と小文字を区別するフォルダー
+
+- case-sensitive属性のフォルダーを含むツリーは拒否しない。`verify_handle`が最終パスを完全一致で比べ、子のパスは列挙した正確な名前から作るので、`Case.txt`と`case.txt`は別の実体として永久削除（`permanent_delete`）と待機キューの受け付け（`Snapshot::capture`）を通る。
+- 捕捉後に大小違いの名前が足された場合、同期の永久削除は各フォルダーを消す直前の`directory_is_empty`で止まり、捕捉済みの子は消えている。名前一覧の照合は待機キューの基準（`Snapshot::verify`と`matches_tree`）だけが行う。
+- 保存領域（metadata・設定・記録の置き場）は区別フォルダーを拒否し（`reject_case_sensitive`）、Prunletは属性を外さない。
+- 1回の要求で`X\a`と`X\A`を両方指定すると、`reject_overlapping`が大小を無視して比べるため要求全体を拒否する。要求を分けるか、親を`--recursive`で渡す。
