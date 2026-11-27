@@ -2,6 +2,14 @@
 
 ## 未リリース
 
+## 1.0.57 - 2026-11-28
+
+- フックが、PowerShellのEncodedCommandで引用を含む代入先（`$agg['D:\'+$f.Name]+=$f.Length`・`$h['k']+=1`・`$o.'Length'=5`）を、検査できないものとして誤って拒否していた不具合を直した。引用内を代入先のデータ、右辺と添字内の括弧を検査対象として許可する。
+- 同じ代入先の読み方の穴で、削除が拒否されずに通る形を塞いだ。`$a[(1)]=Remove-Item x`・`$a[ 0 ]=Remove-Item x`・`[string] $x = Remove-Item x`・`$x, $y = Remove-Item x`・連鎖代入`$x=$y.'a=b'=Remove-Item x`と、shellがpwshの非strictでの`$a['=']=Remove-Item x`・`$h['k']=. Remove-Item x`が対象で、すべて拒否する。
+- 代入演算子と右辺が空白なしでつながる形（`$x =Remove-Item x`・`$x +=ri x`・`$h['k'] =Remove-Item x`）で、削除が拒否されずに通る穴を塞いだ。あわせて、対応しない`]`を含む文が入れ子のshell（`cmd /c del x ]=1`）の検査を飛ばさないようにした。
+- 範囲外として従来どおり検査しないもの: `$function:f='Remove-Item x'`で定義した関数の呼び出し、非strictの`@{a = Remove-Item x}`。
+- 大文字と小文字を区別するフォルダーを含むツリーが削除できなかった不具合を直した。即時削除設定のボリュームと、サイズ超過で永久削除に回る経路では「Case-sensitive directory is not supported for protected storage」で`ambiguous`になり、待機キューの受け付けでは`failed`になっていた。削除対象では名前を大文字小文字まで完全一致で照合し、区別フォルダーを拒否しない。保存領域（metadata・設定・記録）は従来どおり拒否する。1回の要求で大小だけが違うパス（`X\a`と`X\A`）を両方指定した場合は、従来どおり要求全体を拒否する。
+
 ## 1.0.56 - 2026-11-27
 
 - Setup（Velopack）版が保守のスケジュールタスク（毎日03:00とログオン時の`prunlet-maintenance.exe --config <config> maintain --apply`）を登録しない不具合を直した。そのため、Setupで新しく入れた環境では日次の自動整理が動かなかった。導入・更新フックが`Prunlet-Maintenance-<キー>`を`current\prunlet-maintenance.exe`向けに登録・更新し、アンインストールフックが外す。名前・所有印・引数は旧導入の`maintenance-task.ps1`と同じで、所有を確かめられない同名のタスクには触れない。旧導入の所有確認できるタスクは、設定を保ったまま新しい名前へ移して旧名を外す。失敗しても導入は止めず、次の更新・ログオン・`setup repair`で再試行し、状態は`setup status`の`maintenanceTask`に出る。
