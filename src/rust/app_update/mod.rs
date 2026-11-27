@@ -33,6 +33,7 @@ pub mod logon;
 pub mod paths;
 pub mod processes;
 pub mod release;
+pub mod task;
 pub mod trust;
 
 use std::{
@@ -466,6 +467,28 @@ pub fn install_steps(label: &str) {
             record["logon"] = json!({"status":"skipped","detail":"no registry root in this build"});
         }
     }
+    // 4. 保守タスク（毎日 03:00・ログオン時）。旧導入のタスクがあれば所有を確かめて移す。失敗しても導入は止めず、再試行へ回す。
+    match task::ensure_production(&executable) {
+        Some(Ok(report)) => {
+            retry |= report.needs_retry();
+            record["maintenanceTask"] = report.to_json(now_unix());
+        }
+        Some(Err(error)) => {
+            retry = true;
+            record["maintenanceTask"] = json!({"status":"failed","detail":error,"at":now_unix()});
+        }
+        None => {
+            record["maintenanceTask"] =
+                json!({"status":"skipped","detail":"no task scheduler in this build"});
+        }
+    }
+    log_line(
+        &state,
+        &format!(
+            "{label}: maintenance task {}",
+            record["maintenanceTask"]["status"]
+        ),
+    );
     record["needsRetry"] = json!(retry);
     record["label"] = json!(label);
     record["version"] = json!(managed.version());
@@ -568,6 +591,13 @@ fn uninstall_steps() {
                 "uninstall: logon entry removed={:?}",
                 outcome.map(|r| r.map_err(|e| e.to_string()))
             ),
+        );
+    }
+    let task_outcome = task::unregister_production(&managed.executable());
+    if let Some(state) = &state {
+        log_line(
+            state,
+            &format!("uninstall: maintenance task removed={task_outcome:?}"),
         );
     }
     let hosts = host::HostPaths::resolve();
@@ -1286,6 +1316,7 @@ pub fn setup_status() -> Value {
         "pendingVersion": pending,
         "applyMarker": marker,
         "setup": setup,
+        "maintenanceTask": task::status_production(&executable),
         "hostRewrite": hosts,
     })
 }

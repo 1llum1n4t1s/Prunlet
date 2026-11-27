@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+- Setup（Velopack）版が保守のスケジュールタスク（毎日03:00とログオン時の`prunlet-maintenance.exe --config <config> maintain --apply`）を登録しない不具合を直した。そのため、Setupで新しく入れた環境では日次の自動整理が動かなかった。導入・更新フックが`Prunlet-Maintenance-<キー>`を`current\prunlet-maintenance.exe`向けに登録・更新し、アンインストールフックが外す。名前・所有印・引数は旧導入の`maintenance-task.ps1`と同じで、所有を確かめられない同名のタスクには触れない。旧導入の所有確認できるタスクは、設定を保ったまま新しい名前へ移して旧名を外す。失敗しても導入は止めず、次の更新・ログオン・`setup repair`で再試行し、状態は`setup status`の`maintenanceTask`に出る。
+
 ## 1.0.55 - 2026-11-21
 
 - Windowsの同期`delete`・`delete --dry-run`（`--paths-file`と`-- <paths>`）が1回に受け付ける対象を256件から1024件、`--paths-file`の上限を1 MiBから4 MiBへ引き上げた。macOS・Linuxの同期は`--paths-file`が256件・1 MiBのまま（`-- <paths>`は従来どおりCoreの4096件まで）、MCPの`delete_files`（同期・enqueue）、待機キュー`delete-queue`は256件・1 MiBのまま。4096件はdry-runが72.7秒かかり合格条件（dry-run 30秒・実削除120秒）を満たさないため採用していない。重複・親子の検査も高速化した（判定は変えていない）。
