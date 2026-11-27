@@ -350,3 +350,160 @@ fn windows_powershell_positional_argument_is_inspected_as_command() {
         }
     }
 }
+
+/// EncodedCommand（strict）の復号本文として検査した結果。`None`が許可。
+fn strict_reason(script: &str) -> Option<String> {
+    reason(&encoded_command(script), "Bash", None)
+}
+#[test]
+fn strict_assignment_targets_with_quotes_are_data_and_the_right_side_is_inspected() {
+    for script in [
+        r"$agg['D:\'+$f.Name]+=$f.Length",
+        r"foreach($f in [IO.DirectoryInfo]::new('D:\').GetFiles()){ $agg['D:\'+$f.Name]+=$f.Length }",
+        "$agg = $null\n$files = Get-ChildItem\nforeach ($f in $files) {\n  $agg['D:\\' + $f.Name] += $f.Length\n}",
+        "$agg['D:\\'+$f.Name] += $f.Length",
+        "$h['k']='v'",
+        "$h['x=y']=1",
+        "$h['=']=1",
+        "$h[']']=1",
+        "$o.'Length'=5",
+        "$h[\"a b\"]+=1",
+        "$x -= 1",
+        "$a[$i]+=$s",
+        "[string] $x = 'a'",
+        "$x, $y = 1, 2",
+        "'{0}' -f $a",
+        "Write-Output key=del",
+    ] {
+        assert_eq!(strict_reason(script), None, "{script}");
+    }
+}
+#[test]
+fn strict_assignments_hiding_deletions_behind_targets_are_rejected() {
+    let remove = r"Remove-Item C:\fixture\x";
+    let alias = r"ri C:\fixture\x";
+    for (script, token) in [
+        (format!("$h['k']={remove}"), "Remove-Item"),
+        (format!("$h['k']+={alias}"), "ri"),
+        (format!("$h['x=y']={remove}"), "Remove-Item"),
+        (format!("$h['=']={remove}"), "Remove-Item"),
+        (format!("$a['k']=({remove})"), "Remove-Item"),
+        (format!("$h['k']=. {remove}"), "Remove-Item"),
+        (format!("$x=$y.'a=b'={remove}"), "Remove-Item"),
+        (format!("$a[({remove})]=1"), "Remove-Item"),
+        (format!("$a['k'+({alias})]+=1"), "ri"),
+        (format!("$a[@({alias})]=1"), "ri"),
+        (format!("$a[(1)]={remove}"), "Remove-Item"),
+        (format!("$a[(1)] = {remove}"), "Remove-Item"),
+        (format!("$a[(1)].P={remove}"), "Remove-Item"),
+        (format!("$a[0+(1)]={remove}"), "Remove-Item"),
+        (format!("$a['k'+(1)]={remove}"), "Remove-Item"),
+        (format!("$a[$b.ToLower()]+={remove}"), "Remove-Item"),
+        (format!("$a[ 0 ]={remove}"), "Remove-Item"),
+        (format!("$a[0 ] = {remove}"), "Remove-Item"),
+        (format!("$a['k' ]={remove}"), "Remove-Item"),
+        (format!("[string] $x = {remove}"), "Remove-Item"),
+        (format!("$x, $y = {remove}"), "Remove-Item"),
+        (format!("$a[\n'k']={remove}"), "Remove-Item"),
+        (format!("$a[\n0\n]={remove}"), "Remove-Item"),
+        (format!("(Get-Item x)[0] = {remove}"), "Remove-Item"),
+    ] {
+        let found = strict_reason(&script).unwrap_or_default();
+        assert!(found.contains(token), "{script}: {found}");
+    }
+    for (script, message) in [
+        (
+            r#"$a["$(Remove-Item x)"]=1"#,
+            "expandable string subexpressions",
+        ),
+        (r"${C:\fixture\x}='y'", "braced variables"),
+        ("$h['k'+`$x]=1", "quoted assignment targets"),
+    ] {
+        let found = strict_reason(script).unwrap_or_default();
+        assert!(found.contains(message), "{script}: {found}");
+    }
+}
+#[test]
+fn non_strict_assignments_hiding_deletions_behind_targets_are_rejected() {
+    let remove = r"Remove-Item C:\fixture\x";
+    for command in [
+        format!("$a['=']={remove}"),
+        format!("$h['k']=. {remove}"),
+        format!("$a[(1)]={remove}"),
+        format!("$a[ 0 ]={remove}"),
+        r"[string] $x = rm C:\fixture\x".to_owned(),
+    ] {
+        assert!(denied(&command, "pwsh"), "{command}");
+    }
+    for command in ["$h['k']='Remove-Item x'", "$h['x=y']=1"] {
+        assert!(!denied(command, "pwsh"), "{command}");
+    }
+}
+#[test]
+fn lexer_records_quoted_spans_in_the_text() {
+    let spans = |script: &str| {
+        tokens(script, Mode::PowerShell, true)
+            .expect("tokens")
+            .remove(0)
+            .quoted_spans
+    };
+    assert_eq!(spans("$h['x=y']=1"), [(3, 6)]);
+    assert_eq!(spans("$x=''"), [(3, 3)]);
+    assert_eq!(spans("$x='a''b'"), [(3, 6)]);
+    assert_eq!(spans("$x='a'+\"b\""), [(3, 4), (5, 6)]);
+    assert_eq!(spans("$x=@'\nab\n'@"), [(3, 5)]);
+    // マルチバイト文字はbyte位置で数える。二重引用内の`""`と退避の後ろの区間。
+    assert_eq!(spans("$h['日本']=1"), [(3, 9)]);
+    assert_eq!(spans("$x=\"a\"\"b\""), [(3, 6)]);
+    assert_eq!(spans("$x=`$y'a'"), [(5, 6)]);
+    // 閉じていない区間の終了は`usize::MAX`。
+    let open = tokens("$x='abc", Mode::PowerShell, false)
+        .expect("tokens")
+        .remove(0);
+    assert_eq!(open.quoted_spans, [(3, usize::MAX)]);
+}
+#[test]
+fn unmatched_brackets_and_glued_operators_do_not_hide_deletions() {
+    let remove = r"Remove-Item C:\fixture\x";
+    // 末尾の`]=1`などで入れ子shellの検査を飛ばさない（非strict）。
+    for command in [
+        r"& 'C:\Windows\System32\cmd.exe' /c del C:\fixture\x ]=1",
+        r"\Windows\System32\cmd.exe /c del C:\fixture\x ]=1",
+        r".\cmd.exe /c del C:\fixture\x a=b ]",
+        r"& 'C:\Program Files\PowerShell\7\pwsh.exe' -Command Remove-Item C:\fixture\x ]=1",
+    ] {
+        assert!(denied(command, "pwsh"), "{command}");
+    }
+    let bash = reason(
+        r#"pwsh -NoProfile -Command "\Windows\System32\cmd.exe /c del C:\fixture\x ]=1""#,
+        "Bash",
+        None,
+    );
+    assert!(bash.is_some());
+    // 演算子と右辺が空白なしでつながる形（strict・非strict）。
+    for script in [
+        format!("$x ={remove}"),
+        r"$x =ri C:\fixture\x".to_owned(),
+        format!("$x +={remove}"),
+        format!("$x -={remove}"),
+        format!("$x ??={remove}"),
+        format!("$a[0] ={remove}"),
+        format!("$h['k'] ={remove}"),
+        format!("$x, $y ={remove}"),
+    ] {
+        assert!(denied(&script, "pwsh"), "{script}");
+        assert!(strict_reason(&script).is_some(), "{script}");
+    }
+    // 誤検知の候補は許可のまま。
+    for command in [
+        "./configure --x=rm",
+        r".\tool.exe a=b",
+        "git config a.b=c",
+        "Write-Output key=del",
+        "$x = 'a=b'",
+        "$env:X='1'",
+    ] {
+        assert!(!denied(command, "pwsh"), "{command}");
+        assert!(strict_reason(command).is_none(), "{command}");
+    }
+}

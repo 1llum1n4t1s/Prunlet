@@ -104,8 +104,9 @@ impl Inspector {
         let mut name = first_name;
         let mut shown = first_shown;
         let mut glued = first_glued;
+        // 引用で始まる文は文字列dataだが、`$h['k']=Remove-Item x`のように添字・メンバー名の引用を含む代入は右辺を検査する。
         if strict && w[i].quote_start == Some(0) {
-            return Ok(false);
+            return Ok(self.assignment(w, i, depth, strict)?.unwrap_or(false));
         }
         // PowerShellのdot呼出し演算子（`. <command>`）は後続語をコマンドとして現在のscopeで実行する。
         // strictでは字句解析の段階で拒否済みなので、ここに来るのは非strictのPowerShell規則だけである。
@@ -194,8 +195,9 @@ impl Inspector {
             if matches!(name.as_str(), "return" | "throw" | "exit") {
                 return self.expression(w, i + 1, depth, strict);
             }
-            if let Some(v) = self.assignment(w, i, depth, strict)? {
-                return Ok(v);
+            // 代入として読めても右辺に削除がなければ、入れ子shellなどの後続の検査へ進む。
+            if self.assignment(w, i, depth, strict)? == Some(true) {
+                return Ok(true);
             }
         }
         if name == "if" {

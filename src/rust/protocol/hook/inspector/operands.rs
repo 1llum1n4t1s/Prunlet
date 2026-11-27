@@ -102,36 +102,48 @@ impl Inspector {
             i += 1;
         }
         let t = &w[i];
-        let v = &t.text;
-        if !v.starts_with(['$', '.', '[', '=']) {
+        // 英字・`_`で始まる語はコマンド名の候補として通常の検査に任せる。引用で始まる語は代入先になりうる。
+        if t.quote_start != Some(0)
+            && t.text
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        {
             return Ok(None);
         }
-        if let Some(eq) = v.find('=') {
-            // 引用を含む代入先は、復号本文（strict）では解釈を確定できないため拒否する。
-            // 非strictでは入力全体を拒否せず、右辺の検査を続ける。
-            if strict && t.quote_start.is_some_and(|q| q <= eq) {
-                bail!("EncodedCommand quoted assignment targets cannot be inspected.");
-            }
-            if t.quote_start == Some(eq + 1) {
-                return Ok(Some(false));
-            }
-            let rhs = &v[eq + 1..];
-            if rhs.is_empty() {
-                return Ok(Some(self.expression(w, i + 1, depth, strict)?));
-            }
-            let mut expression = vec![Token::new(rhs)];
-            expression[0].quoted = t.quoted;
-            expression.extend_from_slice(&w[i + 1..]);
-            return Ok(Some(self.command(&expression, depth + 1, strict)?));
-        }
-        if let Some(n) = w.get(i + 1) {
-            if (v.starts_with('$') && n.text.eq_ignore_ascii_case("in"))
-                || (n.text.ends_with('=') && n.text.chars().all(|c| "=+-*/%?".contains(c)))
+        let Some((j, eq)) = assignment_operator(w, i) else {
+            if t.text.starts_with('$')
+                && w.get(i + 1)
+                    .is_some_and(|n| n.text.eq_ignore_ascii_case("in"))
             {
                 return Ok(Some(self.expression(w, i + 2, depth, strict)?));
             }
+            return Ok(None);
+        };
+        let target = &w[j];
+        // 引用を含む代入先は添字・メンバー名のdataとして許可する。退避（`` ` ``）を含む語は、
+        // 復号本文（strict）では演算子より前の引用の解釈を確定できないため拒否する。
+        // 非strictでは入力全体を拒否せず、右辺の検査を続ける。
+        if strict && target.escaped && target.quoted_spans.iter().any(|s| s.0 < eq) {
+            bail!("EncodedCommand quoted assignment targets cannot be inspected.");
         }
-        Ok(None)
+        if target.quoted_spans.iter().any(|s| s.0 == eq + 1) {
+            return Ok(Some(false));
+        }
+        let rhs = &target.text[eq + 1..];
+        if rhs.is_empty() {
+            return Ok(Some(self.expression(w, j + 1, depth, strict)?));
+        }
+        // 右辺の語は右辺の区間だけから引用の有無を決め（代入先の引用を継承しない）、連鎖代入のために区間を引き継ぐ。
+        let mut head = Token::new(rhs);
+        head.quoted_spans = target
+            .quoted_spans
+            .iter()
+            .filter(|s| s.0 > eq)
+            .map(|&(s, e)| (s - eq - 1, if e == usize::MAX { e } else { e - eq - 1 }))
+            .collect();
+        head.quoted = !head.quoted_spans.is_empty();
+        let mut expression = vec![head];
+        expression.extend_from_slice(&w[j + 1..]);
+        Ok(Some(self.command(&expression, depth + 1, strict)?))
     }
     fn expanded(&mut self, text: &str, depth: usize) -> Result<bool> {
         let chars: Vec<char> = text.chars().collect();
@@ -316,4 +328,59 @@ impl Inspector {
         }
         Ok(false)
     }
+}
+/// `pos`（`text`内のbyte offset）が語の引用区間の中か。閉じていない区間は語の末尾までとして読む。
+fn in_quoted_span(t: &Token, pos: usize) -> bool {
+    t.quoted_spans
+        .iter()
+        .any(|&(start, end)| pos >= start && pos < end.min(t.text.len()))
+}
+/// 語が引用外の代入演算子（`=`・`+=`・`-=`・`*=`・`/=`・`%=`・`??=`）で始まるか。右辺が直結した形（`=Remove-Item`）を含む。
+fn starts_with_operator(t: &Token) -> bool {
+    !in_quoted_span(t, 0)
+        && ["=", "+=", "-=", "*=", "/=", "%=", "??="]
+            .iter()
+            .any(|op| t.text.starts_with(op))
+}
+/// 語の終わりで、次の語も同じ代入先の続き（`,`区切りの複数代入先・型リテラルと変数・演算子だけの次の語・
+/// 閉じていない添字）か。
+fn target_continues(t: &Token, next: Option<&Token>, depth: i32) -> bool {
+    let last = t.text.len().wrapping_sub(1);
+    let type_literal =
+        t.quote_start.is_none() && t.text.starts_with('[') && t.text.ends_with(']') && depth == 0;
+    depth > 0
+        || type_literal
+        || (t.text.ends_with(',') && !in_quoted_span(t, last))
+        || next.is_some_and(|n| {
+            (n.text.starts_with(',') && !in_quoted_span(n, 0)) || starts_with_operator(n)
+        })
+}
+/// 文の語`w[i..]`から、代入演算子を含む語の番号と`=`の位置を探す。
+///
+/// 演算子は、引用区間の外で角括弧の深さが0以下の最初の`=`（`+=`などの末尾）。語をまたいだ代入先
+/// （`$a[ 0 ] = x`・`[string] $x = x`・`$x, $y = x`）は、語が代入先として連続しているときだけ演算子に数える。
+/// 連続していない`=`はコマンド引数（`Write-Output key=del`）として探さない。ただし`]`が対応しない文
+/// （添字内の括弧で文が割れた`]=x`）は連続していなくても演算子に数える。
+fn assignment_operator(w: &[Token], i: usize) -> Option<(usize, usize)> {
+    let (mut depth, mut unmatched, mut connected) = (0i32, false, true);
+    let mut found = None;
+    for (j, t) in w.iter().enumerate().skip(i) {
+        for (pos, c) in t.text.char_indices() {
+            if in_quoted_span(t, pos) {
+                continue;
+            }
+            match c {
+                '[' => depth += 1,
+                ']' if depth > 0 => depth -= 1,
+                // 対応しない`]`は、文の先頭が`]`の場合（添字内の括弧で文が割れた残り`]=x`）だけを数える。
+                ']' => unmatched |= j == i && pos == 0,
+                '=' if found.is_none() && (depth <= 0 || t.escaped) => {
+                    found = Some((j, pos, connected));
+                }
+                _ => {}
+            }
+        }
+        connected = connected && target_continues(t, w.get(j + 1), depth);
+    }
+    found.and_then(|(j, pos, linked)| (linked || unmatched).then_some((j, pos)))
 }

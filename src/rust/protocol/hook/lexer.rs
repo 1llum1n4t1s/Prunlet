@@ -37,6 +37,12 @@ impl LexFound {
         }
     }
 }
+/// 引用を閉じるとき、直近の未閉の引用区間の終了を現在の語の長さに確定する。
+fn close_quoted_span(t: &mut Token) {
+    if let Some(span) = t.quoted_spans.last_mut() {
+        span.1 = t.text.len();
+    }
+}
 /// 新しい読みの既定の字句解析（単体テストで語の分け方を確認するのに使う）。
 #[cfg(test)]
 pub(super) fn tokens(script: &str, mode: Mode, strict: bool) -> Result<Vec<Token>> {
@@ -276,6 +282,7 @@ pub(super) fn tokens_with(
                 }
                 if c == '\'' {
                     quote = '\0';
+                    close_quoted_span(&mut t);
                 } else {
                     t.text.push(c);
                 }
@@ -326,6 +333,7 @@ pub(super) fn tokens_with(
                     i += 1;
                 } else {
                     quote = '\0';
+                    close_quoted_span(&mut t);
                 }
             } else {
                 t.text.push(c);
@@ -396,7 +404,9 @@ pub(super) fn tokens_with(
                 t.quote_start = Some(t.text.len());
             }
             let body = here_string(&s, &mut i, here_quote, smart_quotes)?;
+            let span_start = t.text.len();
             t.text.push_str(&body);
+            t.quoted_spans.push((span_start, t.text.len()));
             t.quoted = true;
             t.quote_segments += 1;
             t.non_single_quote = true;
@@ -471,6 +481,7 @@ pub(super) fn tokens_with(
             }
             previous_equal = false;
             quote = ANSI_C_QUOTE;
+            t.quoted_spans.push((t.text.len(), usize::MAX));
             t.quoted = true;
             t.quote_segments += 1;
             i += 2;
@@ -495,6 +506,7 @@ pub(super) fn tokens_with(
             }
             previous_equal = false;
             quote = kind;
+            t.quoted_spans.push((t.text.len(), usize::MAX));
             t.quoted = true;
             t.quote_segments += 1;
             if kind != '\'' {

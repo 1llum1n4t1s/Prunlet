@@ -494,6 +494,43 @@ $encodedCases += @(
     @{ name='encoded-pwsh-stdin-file'; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand 'pwsh -NoProfile -File -')); pass=$false },
     @{ name='encoded-pwsh-dynamic-file'; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand 'pwsh -NoProfile -File $script')); pass=$false }
 )
+# 引用を含む代入先は右辺・添字内括弧を検査したうえで通し、代入に隠した削除は拒否する。
+$assignTargetAllowed = @(
+    @{ name='quoted-index-concat'; body='foreach($f in [IO.DirectoryInfo]::new(''D:\'').GetFiles()){ $agg[''D:\''+$f.Name]+=$f.Length }' },
+    @{ name='quoted-index-equals'; body='$h[''x=y'']=1; $h[''='']=1' },
+    @{ name='quoted-member'; body='$o.''Length''=5' },
+    @{ name='typed-target'; body='[string] $x = ''a''; $x, $y = 1, 2' }
+)
+$assignTargetDenied = @(
+    @{ name='quoted-index-rhs'; body='$h[''k'']=Remove-Item <FILE>' },
+    @{ name='quoted-index-equals-rhs'; body='$h[''='']=Remove-Item <FILE>' },
+    @{ name='quoted-index-dot-rhs'; body='$h[''k'']=. Remove-Item <FILE>' },
+    @{ name='quoted-member-chain'; body='$x=$y.''a=b''=Remove-Item <FILE>' },
+    @{ name='paren-index'; body='$a[(1)]=Remove-Item <FILE>' },
+    @{ name='spaced-index'; body='$a[ 0 ]=Remove-Item <FILE>' },
+    @{ name='type-prefix'; body='[string] $x = Remove-Item <FILE>' },
+    @{ name='multi-target'; body='$x, $y = Remove-Item <FILE>' },
+    @{ name='index-paren-command'; body='$a[(Remove-Item <FILE>)]=1' },
+    @{ name='glued-rhs'; body='$x =Remove-Item <FILE>' },
+    @{ name='glued-rhs-alias-compound'; body='$x +=ri <FILE>' },
+    @{ name='glued-rhs-index'; body='$h[''k''] =Remove-Item <FILE>' },
+    @{ name='glued-rhs-multi-target'; body='$x, $y =Remove-Item <FILE>' }
+)
+# 代入に見える末尾（`]=1`・`a=b ]`）を足しても、入れ子のshellの本文の検査を飛ばさない。
+$cases += @(
+    @{ name='unmatched-bracket-cmd-quoted-path'; command='& ''C:\Windows\System32\cmd.exe'' /c del <FILE> ]=1'; shell='pwsh'; pass=$false },
+    @{ name='unmatched-bracket-cmd-rooted-path'; command='\Windows\System32\cmd.exe /c del <FILE> ]=1'; shell='pwsh'; pass=$false },
+    @{ name='unmatched-bracket-cmd-dot-path'; command='.\cmd.exe /c del <FILE> a=b ]'; shell='pwsh'; pass=$false },
+    @{ name='unmatched-bracket-pwsh-quoted-path'; command='& ''C:\Program Files\PowerShell\7\pwsh.exe'' -Command Remove-Item <FILE> ]=1'; shell='pwsh'; pass=$false },
+    @{ name='unmatched-bracket-bash-wrapper'; command='pwsh -NoProfile -Command "\Windows\System32\cmd.exe /c del <FILE> ]=1"'; pass=$false },
+    @{ name='command-argument-equals-allowed'; command='Write-Output key=del'; shell='pwsh'; pass=$true }
+)
+foreach ($case in $assignTargetAllowed) {
+    $encodedCases += @{ name="encoded-assign-target-allow-$($case.name)"; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand $case.body)); pass=$true }
+}
+foreach ($case in $assignTargetDenied) {
+    $encodedCases += @{ name="encoded-assign-target-deny-$($case.name)"; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand $case.body)); pass=$false }
+}
 $cases += $encodedCases
 # 引用終端のヒアドキュメント本文は、ファイルへのcatだけがdataとして受け取る。本文の後ろ・shellへ渡る形の削除は拒否する。
 $cases += @(

@@ -50,6 +50,9 @@ pub(super) struct Token {
     /// 語が引用外・非退避のリダイレクト演算子（`<`・`>`。fd番号の数字が前に付く形を含む）で始まるか。
     /// 退避・引用した`\>`・`">"`・`2">"x`はoptionの値などの通常の語で、リダイレクトとして読み飛ばさない。
     pub(super) redirect: bool,
+    /// 引用ごとの区間（`text`内のbyte offset。開始は含み、終了は含まない）。閉じていない引用の終了は`usize::MAX`で、
+    /// `text`の末尾として読む。PowerShellの代入先で、引用内の`=`・`[`・`]`を演算子・添字と取り違えないために使う。
+    pub(super) quoted_spans: Vec<(usize, usize)>,
 }
 impl Token {
     pub(super) fn new(text: impl Into<String>) -> Self {
@@ -71,6 +74,7 @@ impl Token {
             continued: false,
             brace: false,
             redirect: false,
+            quoted_spans: Vec::new(),
         }
     }
     /// 語全体が1つの単一引用だけでできたPowerShellの静的リテラルか（`'...'`、`''`は`'`）。
