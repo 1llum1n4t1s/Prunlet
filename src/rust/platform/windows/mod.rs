@@ -163,6 +163,8 @@ impl PinnedFile {
         }
         Ok(())
     }
+    /// 保存領域（metadata・設定・記録の置き場）専用の検査。大文字小文字を区別するフォルダーを拒否する。
+    /// 削除対象のツリーには使わない（対象側は完全一致の名前で照合する）。
     pub fn reject_case_sensitive(&self) -> Result<()> {
         let mut flags = 0u32;
         let ok = unsafe {

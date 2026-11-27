@@ -1601,7 +1601,9 @@ fn capture_tree(
     if id.is_directory() && !id.is_reparse() {
         let _directory = path::pin_directories(path)?;
         let enumerator = PinnedFile::open(path, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, 3)?;
-        enumerator.reject_case_sensitive()?;
+        // 削除対象のツリーでは、大文字小文字を区別するフォルダーを拒否しない。
+        // 名前は大文字小文字まで完全一致で照合する（`verify_handle`が最終パスを完全一致で比べ、
+        // 子のパスは列挙した正確な名前から作る）。区別フォルダーでも安全性は保たれる。
         let entries = native::directory_entries(enumerator.raw())?;
         if !recursive && !entries.is_empty() {
             bail!("Nonempty directories require explicit recursive deletion");
@@ -3216,6 +3218,214 @@ mod tests {
                 "Windows rejected the attempted parent replacement while original entries were held; both original and external alias remain intact, and no disposition was issued. The post-replacement comparison branch was not reached on this host."
             );
         }
+        Ok(())
+    }
+    /// 空のdirectoryへ大文字小文字を区別する属性を付け、付いたことを読み直す。付けられなければ失敗にする。
+    fn set_case_sensitive(path: &Path) -> Result<()> {
+        const CASE_SENSITIVE_DIR: u32 = 1;
+        let handle = PinnedFile::open(path, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, 7)?;
+        let flags = CASE_SENSITIVE_DIR;
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                handle.raw(),
+                FileCaseSensitiveInfo,
+                (&flags as *const u32).cast(),
+                4,
+            )
+        };
+        anyhow::ensure!(
+            ok != 0,
+            "Could not enable case sensitivity on {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        let mut actual = 0u32;
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                handle.raw(),
+                FileCaseSensitiveInfo,
+                (&mut actual as *mut u32).cast(),
+                4,
+            )
+        };
+        anyhow::ensure!(
+            ok != 0 && actual & CASE_SENSITIVE_DIR != 0,
+            "Case sensitivity was not applied to {}",
+            path.display()
+        );
+        Ok(())
+    }
+    /// 区別ありの`parent`の下に、`Case.txt`/`case.txt`と`Sub`/`sub`（中も区別あり）を持つ`Root`を作る。
+    /// 大小違いの兄弟`root`（中にファイル1つ）も同じ親に作る。`Root`の操作で取り違えないことの確認用。
+    fn case_sensitive_tree(label: &str) -> Result<(PathBuf, PathBuf, PathBuf)> {
+        let base = fixture(label)?;
+        let parent = base.join("cs");
+        std::fs::create_dir(&parent)?;
+        set_case_sensitive(&parent)?;
+        let lower = parent.join("root");
+        std::fs::create_dir(&lower)?;
+        set_case_sensitive(&lower)?;
+        std::fs::write(lower.join("lower.txt"), b"lower sibling")?;
+        let root = parent.join("Root");
+        std::fs::create_dir(&root)?;
+        set_case_sensitive(&root)?;
+        std::fs::write(root.join("Case.txt"), b"upper")?;
+        std::fs::write(root.join("case.txt"), b"lower")?;
+        for (name, content) in [("Sub", b"S".as_slice()), ("sub", b"s".as_slice())] {
+            let sub = root.join(name);
+            std::fs::create_dir(&sub)?;
+            set_case_sensitive(&sub)?;
+            std::fs::write(sub.join("inner.txt"), content)?;
+        }
+        Ok((base, parent, root))
+    }
+    /// 大小違いの兄弟`root`の実体を記録する。
+    fn lower_sibling_identity(parent: &Path) -> Result<FileIdentity> {
+        Ok(PinnedFile::open(&parent.join("root"), FILE_READ_ATTRIBUTES, 7)?.identity()?)
+    }
+    /// 兄弟`root`が、記録した実体のまま中身も変わっていないことを確かめる。
+    fn assert_lower_sibling_untouched(parent: &Path, before: &FileIdentity) -> Result<()> {
+        let after = lower_sibling_identity(parent)?;
+        assert!(before.same_object(&after));
+        assert_eq!(
+            std::fs::read(parent.join("root").join("lower.txt"))?,
+            b"lower sibling"
+        );
+        Ok(())
+    }
+    #[test]
+    fn case_sensitive_capture_keeps_case_variant_children() -> Result<()> {
+        let (_base, parent, root) = case_sensitive_tree("cs-capture")?;
+        let mut tree = vec![];
+        capture_tree(&root, true, &mut tree, usize::MAX, None)?;
+        assert_eq!(tree.len(), 7);
+        let lower = lower_sibling_identity(&parent)?;
+        assert!(tree.iter().all(|entry| !entry.identity.same_object(&lower)));
+        assert_eq!(tree[0].children, ["Case.txt", "Sub", "case.txt", "sub"]);
+        let mut ids = BTreeSet::new();
+        for entry in &tree {
+            assert!(ids.insert((entry.identity.volume, entry.identity.id)));
+        }
+        for name in ["Case.txt", "Sub", "case.txt", "sub"] {
+            assert!(tree.iter().any(|entry| entry.path == root.join(name)));
+        }
+        Ok(())
+    }
+    #[test]
+    fn case_sensitive_snapshot_rejects_case_variant_replacement_or_addition() -> Result<()> {
+        let (_base, _parent, root) = case_sensitive_tree("cs-snapshot")?;
+        let snapshot = Snapshot::capture(&root, true)?;
+        snapshot.verify()?;
+        let mut same = vec![];
+        capture_tree(&root, true, &mut same, usize::MAX, None)?;
+        snapshot.matches_tree(&same)?;
+        // 同じ名前の別の実体へ差し替える。保持中のhandleは共有削除で開いているため、改名して空ける。
+        std::fs::rename(root.join("case.txt"), root.join("moved.txt"))?;
+        std::fs::write(root.join("case.txt"), b"replacement")?;
+        let mut replaced = vec![];
+        capture_tree(&root, true, &mut replaced, usize::MAX, None)?;
+        assert!(snapshot.matches_tree(&replaced).is_err());
+        assert!(snapshot.verify().is_err());
+        // 大小違いの名前の追加も拒否する（別の基準で確認する）。
+        let (_base, _parent, root) = case_sensitive_tree("cs-snapshot-add")?;
+        let snapshot = Snapshot::capture(&root, true)?;
+        std::fs::write(root.join("CASE.txt"), b"added")?;
+        let mut added = vec![];
+        capture_tree(&root, true, &mut added, usize::MAX, None)?;
+        assert!(snapshot.matches_tree(&added).is_err());
+        assert!(snapshot.verify().is_err());
+        Ok(())
+    }
+    /// 区別なしのmetadataと設定を作る（metadataを区別ありにするのは、そのテストだけ）。
+    fn case_sensitive_config(base: &Path) -> Result<Config> {
+        let metadata = base.join("metadata");
+        std::fs::create_dir(&metadata)?;
+        Ok(Config {
+            path: base.join("config.json"),
+            data: crate::config::ConfigData {
+                backup_directory: metadata.to_string_lossy().into(),
+                ..Default::default()
+            },
+        })
+    }
+    #[test]
+    fn permanent_delete_removes_case_sensitive_tree_with_variants() -> Result<()> {
+        let _serial = PERMANENT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (base, parent, root) = case_sensitive_tree("cs-permanent")?;
+        let sibling = parent.join("Target");
+        std::fs::create_dir(&sibling)?;
+        std::fs::write(sibling.join("keep.txt"), b"keep")?;
+        let config = case_sensitive_config(&base)?;
+        let lower = lower_sibling_identity(&parent)?;
+        let mut prepared = prepare(&config, &root, true, true)?
+            .ok_or_else(|| anyhow::anyhow!("Missing case-sensitive fixture root"))?;
+        let mut started = false;
+        permanent_delete(
+            &config,
+            &mut prepared,
+            true,
+            None,
+            &mut started,
+            &PermanentState::default(),
+            None,
+        )?;
+        assert!(started);
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(sibling.join("keep.txt"))?, b"keep");
+        assert_lower_sibling_untouched(&parent, &lower)?;
+        Ok(())
+    }
+    #[test]
+    fn permanent_delete_preserves_case_variant_added_after_capture() -> Result<()> {
+        let _serial = PERMANENT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (base, _parent, root) = case_sensitive_tree("cs-added")?;
+        let config = case_sensitive_config(&base)?;
+        let mut prepared = prepare(&config, &root, true, true)?
+            .ok_or_else(|| anyhow::anyhow!("Missing case-sensitive fixture root"))?;
+        let added = root.join("CASE.TXT");
+        let added_copy = added.clone();
+        *PERMANENT_AFTER_CAPTURE.lock().unwrap() = Some(Box::new(move || {
+            std::fs::write(&added_copy, b"added after capture")?;
+            Ok(())
+        }));
+        let _reset = AfterCaptureReset;
+        let mut started = false;
+        let outcome = permanent_delete(
+            &config,
+            &mut prepared,
+            true,
+            None,
+            &mut started,
+            &PermanentState::default(),
+            None,
+        );
+        let error = outcome.expect_err("A variant added after capture must stop deletion");
+        assert!(
+            format!("{error:#}").contains("Directory membership changed"),
+            "{error:#}"
+        );
+        assert!(started);
+        assert_eq!(std::fs::read(&added)?, b"added after capture");
+        Ok(())
+    }
+    #[test]
+    fn coordination_still_rejects_case_sensitive_metadata_directory() -> Result<()> {
+        let base = fixture("cs-metadata")?;
+        let config = case_sensitive_config(&base)?;
+        let metadata = base.join("metadata");
+        set_case_sensitive(&metadata)?;
+        let error = coordination::acquire(&config, None, None)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("Case-sensitive metadata must be rejected"))?;
+        assert!(
+            format!("{error:#}").contains("Case-sensitive directory is not supported"),
+            "{error:#}"
+        );
+        assert!(!metadata.join("maintenance.lock").exists());
         Ok(())
     }
     #[test]
