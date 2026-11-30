@@ -1,11 +1,12 @@
+mod fd_limit;
 mod mach;
 pub mod path;
-pub(crate) mod startup;
 mod queue;
 #[allow(unexpected_cfgs)]
 #[cfg(all(debug_assertions, prunlet_macos_race_tests))]
 mod race_tests;
 mod security;
+pub(crate) mod startup;
 
 use crate::{config::Config, service::Progress};
 use anyhow::{Context, Result, bail};
@@ -305,6 +306,7 @@ struct FdBudget {
 }
 impl FdBudget {
     fn new(queue: bool) -> Result<Self> {
+        fd_limit::raise_nofile_limit();
         let mut limits: libc::rlimit = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -329,7 +331,10 @@ impl FdBudget {
         }
         if self.cache.len() >= self.capacity {
             if !self.queue || self.capacity < 4096 {
-                bail!("RLIMIT_NOFILE cannot safely retain this request; no targets were changed");
+                bail!(
+                    "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
+                    fd_limit::SPLIT_HINT
+                );
             }
             bail!("At most 4096 nodes and ancestors may be retained");
         }
@@ -345,7 +350,10 @@ impl FdBudget {
         }
         if self.cache.len() >= self.capacity {
             if !self.queue || self.capacity < 4096 {
-                bail!("RLIMIT_NOFILE cannot safely retain this request; no targets were changed");
+                bail!(
+                    "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
+                    fd_limit::SPLIT_HINT
+                );
             }
             bail!("At most 4096 nodes and ancestors may be retained");
         }
@@ -625,7 +633,9 @@ fn trash(path: &Path, expected: &Identity) -> Result<()> {
     use objc2_foundation::{NSFileManager, NSString, NSURL};
     objc2::rc::autoreleasepool(|_| {
         let text = NSString::from_str(path.to_str().context("Path is not UTF-8")?);
-        let url = NSURL::fileURLWithPath(&text);
+        // 種別はファイルシステムへ問い合わせず、固定済みの実体から渡す。`fileURLWithPath:`は
+        // 自分で種別を調べるため、ディレクトリを指すsymlinkがリンク先として扱われ得る。
+        let url = NSURL::fileURLWithPath_isDirectory(&text, expected.is_dir());
         let mut result = None;
         NSFileManager::defaultManager()
             .trashItemAtURL_resultingItemURL_error(&url, Some(&mut result))

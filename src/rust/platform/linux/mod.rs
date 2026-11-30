@@ -1,5 +1,6 @@
-pub mod path;
+mod fd_limit;
 mod package;
+pub mod path;
 pub(crate) mod startup;
 
 use crate::{config::Config, service::Progress};
@@ -452,6 +453,8 @@ pub fn execute(
         !paths.is_empty() && paths.len() <= 4096,
         crate::files::sync_count_error(4096)
     );
+    // 全対象のFDを保持する前に上限を引き上げる。
+    fd_limit::raise_nofile_limit();
     let root = home_trash()?;
     let mount = Dir::nearest(&root)?.identity.mount;
     let protected = Protected::new(config, &root)?;
@@ -469,7 +472,16 @@ pub fn execute(
             }
             let result = Target::inspect(&path, recursive, &protected, mount);
             previous.push(path);
-            result
+            result.map_err(|error| {
+                if fd_limit::is_fd_exhausted(&error) {
+                    error.context(format!(
+                        "Too many open files to retain this request; no targets were changed. {}",
+                        fd_limit::SPLIT_HINT
+                    ))
+                } else {
+                    error
+                }
+            })
         })();
         prepared.push((input, target));
     }

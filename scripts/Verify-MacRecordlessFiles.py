@@ -264,6 +264,24 @@ def main():
             assert link.is_symlink()
         check('leaf symlink is trashed without following target', symlink_leaf)
 
+        def directory_symlink_leaf():
+            linked = root / 'linked-directory'
+            linked.mkdir()
+            (linked / 'child').write_bytes(b'child')
+            linked_id = (linked.lstat().st_dev, linked.lstat().st_ino)
+            link = root / 'directory-link'
+            link.symlink_to(linked, target_is_directory=True)
+            link_id = (link.lstat().st_dev, link.lstat().st_ino)
+            track(link, link_id)
+            assert status(invoke('delete', {'paths': [str(link)]})) == 'recycled'
+            # symlink自体だけが移り、リンク先のディレクトリと中身は元の場所に残る。
+            assert (linked.lstat().st_dev, linked.lstat().st_ino) == linked_id
+            assert (linked / 'child').read_bytes() == b'child'
+            restore_fixture(link, link_id)
+            trash_fixtures.clear()
+            assert link.is_symlink()
+        check('leaf symlink to a directory is trashed without following target', directory_symlink_leaf)
+
         def recursive():
             directory = root / 'recursive'
             directory.mkdir()

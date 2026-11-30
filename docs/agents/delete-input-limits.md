@@ -5,7 +5,7 @@
 ## 入口ごとの上限
 
 - Windowsの同期`delete`・`delete --dry-run`（`--paths-file`と`-- <paths>`）は1024件、`--paths-file`は4 MiB。
-- macOS・Linuxの同期は、`--paths-file`が256件・1 MiB、`-- <paths>`は入口で絞らずCoreの4096件まで（従来のまま）。
+- macOS・Linuxの同期は、`--paths-file`が256件・1 MiB、`-- <paths>`は入口で絞らずCoreの4096件まで（従来のまま）。同期経路は対象ごとにFDを保持する（macOSは1つ、Linuxは2つ）ため、削除前に`RLIMIT_NOFILE`のsoft limitをhard limitまで引き上げる。hard limitが低い環境では件数上限以下でもFD不足で全体を拒否し得る（何も変更せず、分けて呼び直す方法を示す）。
 - MCPの`delete_files`（同期・enqueueとも全OS）と待機キューは256件で据え置く。
 
 ## 据え置きと不採用の理由
