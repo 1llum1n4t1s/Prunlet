@@ -81,4 +81,4 @@ mv -f "$root/bin/prunlet.new" "$root/bin/prunlet" &&
 
 ## リリースビルド
 
-Apple Silicon実機で、公開するコミットのクリーンなソースから `bash scripts/Publish-PrunletMac.sh <外部の新規出力先> <40桁SHA>` を実行します。スクリプトにDeveloper IDの署名用キーチェーンと `notarytool` の認証プロファイルを環境変数で指定します。公証の `Accepted` と配布ZIPの版・コミット・SHA-256を確認し、同じ実物を `scripts/Send-PrunletMacPackage.ps1` でR2の不変キーへ新規作成のみで送ってから、`release/<版>` のrefで `prunlet-mac-release.yml` を実行して署名付きマニフェストを発行します。手順は[Apple Silicon版の公開手順](distribution.md#apple-silicon版の公開手順)、WindowsのZIPは[配布経路](distribution.md)を参照してください。
+Apple Silicon実機で、公開するコミットのクリーンなソースから `bash scripts/Publish-PrunletMac.sh <外部の新規出力先> <40桁SHA>` を実行します。スクリプトにDeveloper IDの署名用キーチェーンと `notarytool` の認証プロファイルを環境変数で指定します。公証の `Accepted` と配布ZIPの版・コミット・SHA-256を確認し、同じ実物を `scripts/Send-PrunletMacPackage.ps1` でR2の不変キーへ新規作成のみで送ってから、タグ `v<版>` のrefで `prunlet-mac-release.yml` を実行して署名付きマニフェストを発行します。手順は[Apple Silicon版の公開手順](distribution.md#apple-silicon版の公開手順)、WindowsのZIPは[配布経路](distribution.md)を参照してください。

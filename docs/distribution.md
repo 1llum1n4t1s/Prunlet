@@ -107,7 +107,7 @@ secrets・variables: R2は上記ZIPと同じ資格情報と`PRUNLET_R2_BUCKET`�
 
 `vava` のMac工程は `ssh mac` のApple Silicon実機で実行する。ビルド・署名・公証・ZIP生成はGitHub Actionsで行わない。Actionsの`prunlet-mac-release.yml`は、実機で作ったZIPをR2上で照合して署名付きマニフェストを発行するだけで、自分でビルドしていない物に署名する。Developer IDの署名と公証の検証（Appleの信頼）はクライアント側（インストーラー・起動時更新）の責任で、workflowでは行わない。
 
-1. `ssh -o BatchMode=yes mac 'uname -sm; xcode-select -p'` で `Darwin arm64` とXcodeを確認する。非対話SSHから、`rust-toolchain.toml` のツールチェーンと `aarch64-apple-darwin` を使えるようにする。Mac上の外部作業ディレクトリに、`release/<版>`（`main`に含まれる固定済みリリースSHA）のクリーンなチェックアウトと専用出力先を用意する。
+1. `ssh -o BatchMode=yes mac 'uname -sm; xcode-select -p'` で `Darwin arm64` とXcodeを確認する。非対話SSHから、`rust-toolchain.toml` のツールチェーンと `aarch64-apple-darwin` を使えるようにする。Mac上の外部作業ディレクトリに、軽量タグ`v<版>`（`main`に含まれる固定済みリリースSHA）のクリーンなチェックアウトと専用出力先を用意する。
 2. [Macのリリースビルド](macos.md#リリースビルド)に従い、同じSSHセッションでDeveloper ID Applicationの署名鍵と `notarytool` のプロファイルを使う。資格情報が未配置なら、管理者の署名用正本から今回専用のキーチェーンを準備する。鍵やパスワードをソース・ログ・GitHubへ渡さず、一時キーチェーンと鍵の作業コピーは作業後に清掃する。
 3. 公証の `Accepted` と `package.json` の版・SHA・`osx-arm64`・ZIPのサイズとSHA-256を確認する。Macから転送した同じ `prunlet-update-osx-arm64.zip` を、送信直前に再度照合する。
 4. `scripts/Send-PrunletMacPackage.ps1 -PackagePath <ZIP絶対パス> -CommitSha <40桁SHA> -Version <版>`で、R2の不変キー`releases/1llum1n4t1s/prunlet/<commit>/osx-arm64/<sha256>.zip`へ新規作成のみで送る。ZIPの2項目・`manifest.json`の版・commit・runtime・実行体の長さとSHA-256を送信前に独立に検査する。R2の資格情報だけを使い、Macの資格情報やマニフェストの署名鍵は使わない。同じsha256の再送は既存objectを照合するだけで上書きしない。
