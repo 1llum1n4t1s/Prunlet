@@ -104,7 +104,9 @@ pub fn normalize_paths(config: &Config, args: &Value, limit: PathLimit) -> Resul
                 .ok_or_else(|| anyhow::anyhow!("Target has no name"))?,
         );
         let (final_path, directory) = if let Some(fixed) = inspect(&final_path)? {
-            (fixed.final_path()?, fixed.initial_identity().is_directory())
+            // `final_path`は列挙名用の緩い規則で返すため、要求rootには外部入力用の規則を改めて課す。
+            let actual = path::file_delete_absolute(&fixed.final_path()?)?;
+            (actual, fixed.initial_identity().is_directory())
         } else {
             (final_path, false)
         };
@@ -1548,6 +1550,20 @@ fn permanent_delete(
 fn verify_permanent_absence(path: &Path) -> Result<()> {
     (||->Result<()>{if inspect(path)?.is_some(){bail!("The source name is still present");}Ok(())})().with_context(||format!("Windows accepted a deletion request for the previously fixed object. Verification after Prunlet closed its deletion handle failed for entry {}",path.display()))
 }
+/// 捕捉中のフォルダー1階層分。列挙用handleは`FILE_SHARE_DELETE`なしで開いており、
+/// 子孫を捕捉し終えるまで保持して、このフォルダーの名前（改名・削除）を固定する。
+struct CaptureFrame {
+    path: PathBuf,
+    identity: FileIdentity,
+    enumerator: PinnedFile,
+    entries: std::vec::IntoIter<native::DirectoryEntry>,
+}
+/// `path`以下を前順（親が子より前）で捕捉する。
+///
+/// rootの祖先は`pin_directories`で捕捉の間ずっと固定し、root以下の各フォルダーは
+/// 自分の列挙用handle1つで固定する。同時に開くhandleは捕捉済みentry数と深さに比例し、
+/// 再帰はヒープ上の`stack`で行うため、深いツリーでもhandle数が深さの二乗にならず、
+/// スタックも消費しない。子の親は、列挙した親の保持handleの現在値と捕捉時の実体・属性で照合する。
 fn capture_tree(
     path: &Path,
     recursive: bool,
@@ -1555,9 +1571,6 @@ fn capture_tree(
     limit: usize,
     enumerated: Option<(&FileIdentity, &native::DirectoryEntry)>,
 ) -> Result<()> {
-    if tree.len() >= limit {
-        bail!("Deletion snapshot exceeds its entry limit");
-    }
     let _parents = path::pin_directories(
         path.parent()
             .ok_or_else(|| anyhow::anyhow!("Missing parent"))?,
@@ -1567,6 +1580,52 @@ fn capture_tree(
         .last()
         .ok_or_else(|| anyhow::anyhow!("Missing captured parent"))?
         .identity()?;
+    let mut stack = Vec::new();
+    stack.extend(capture_entry(
+        path,
+        recursive,
+        tree,
+        limit,
+        parent_identity,
+        enumerated,
+    )?);
+    while let Some(frame) = stack.last_mut() {
+        let Some(entry) = frame.entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let child = frame.path.join(&entry.name);
+        let next = frame
+            .enumerator
+            .identity()
+            .and_then(|parent_identity| {
+                capture_entry(
+                    &child,
+                    recursive,
+                    tree,
+                    limit,
+                    parent_identity,
+                    Some((&frame.identity, &entry)),
+                )
+            })
+            // 最深の失敗entryを保持し、要求rootのDTOは変更しない。
+            .map_err(|error| error.context(FailureEntry(child.clone())))?;
+        stack.extend(next);
+    }
+    Ok(())
+}
+/// 1つのentryを捕捉して`tree`へ加える。非reparseのフォルダーなら子の列挙を返す。
+fn capture_entry(
+    path: &Path,
+    recursive: bool,
+    tree: &mut Vec<TreeEntry>,
+    limit: usize,
+    parent_identity: FileIdentity,
+    enumerated: Option<(&FileIdentity, &native::DirectoryEntry)>,
+) -> Result<Option<CaptureFrame>> {
+    if tree.len() >= limit {
+        bail!("Deletion snapshot exceeds its entry limit");
+    }
     let original = PinnedFile::open(path, FILE_READ_ATTRIBUTES, 7)?;
     let id = original.identity()?;
     verify_handle(&original, path, &id)?;
@@ -1599,8 +1658,10 @@ fn capture_tree(
         children: vec![],
     });
     if id.is_directory() && !id.is_reparse() {
-        let _directory = path::pin_directories(path)?;
+        // 列挙用handleは改名・削除を共有しない。名前・実体・属性を元handleと同じ基準で照合し、
+        // 子孫の捕捉が終わるまで保持してこのフォルダーの名前を固定する。
         let enumerator = PinnedFile::open(path, FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY, 3)?;
+        verify_handle(&enumerator, path, &id)?;
         // 削除対象のツリーでは、大文字小文字を区別するフォルダーを拒否しない。
         // 名前は大文字小文字まで完全一致で照合する（`verify_handle`が最終パスを完全一致で比べ、
         // 子のパスは列挙した正確な名前から作る）。区別フォルダーでも安全性は保たれる。
@@ -1610,19 +1671,14 @@ fn capture_tree(
         }
         tree[index].children = entries.iter().map(|e| e.name.clone()).collect();
         tree[index].children.sort();
-        for entry in entries {
-            let child = path.join(&entry.name);
-            capture_tree(&child, recursive, tree, limit, Some((&id, &entry))).map_err(|error| {
-                // 最深の失敗entryを保持し、要求rootのDTOは変更しない。
-                if error.downcast_ref::<FailureEntry>().is_some() {
-                    error
-                } else {
-                    error.context(FailureEntry(child.clone()))
-                }
-            })?;
-        }
+        return Ok(Some(CaptureFrame {
+            path: path.to_owned(),
+            identity: id,
+            enumerator,
+            entries: entries.into_iter(),
+        }));
     }
-    Ok(())
+    Ok(None)
 }
 // NTFSのdirectory列挙にはhardlink名に残った古い時刻が返る。
 // 時刻の基準は、列挙IDと照合した後に保持した元handleからだけ取得する。
@@ -3410,6 +3466,140 @@ mod tests {
         );
         assert!(started);
         assert_eq!(std::fs::read(&added)?, b"added after capture");
+        Ok(())
+    }
+    /// `\\?\`形にして、Win32の名前変換（末尾のピリオド・空白の除去）を通さずに作る。
+    fn verbatim(path: &Path) -> PathBuf {
+        PathBuf::from(format!(r"\\?\{}", path.display()))
+    }
+    /// 外部入力用の規則では拒否される名前（末尾のピリオド・空白）の子を持つ`root`を作る。
+    fn trailing_name_tree(label: &str) -> Result<(PathBuf, PathBuf)> {
+        let base = fixture(label)?;
+        let root = base.join("root");
+        std::fs::create_dir(&root)?;
+        let dot = root.join("dot.");
+        std::fs::create_dir(verbatim(&dot))?;
+        std::fs::write(verbatim(&dot.join("inner .txt")), b"inner")?;
+        std::fs::write(verbatim(&root.join("space ")), b"space")?;
+        std::fs::write(root.join("plain.txt"), b"plain")?;
+        Ok((base, root))
+    }
+    #[test]
+    fn trailing_name_children_pass_capture_and_queue_snapshot() -> Result<()> {
+        let (_base, root) = trailing_name_tree("trailing-capture")?;
+        let mut tree = vec![];
+        capture_tree(&root, true, &mut tree, usize::MAX, None)?;
+        assert_eq!(tree.len(), 5);
+        assert_eq!(tree[0].children, ["dot.", "plain.txt", "space "]);
+        for name in [r"dot.", r"dot.\inner .txt", "space "] {
+            assert!(
+                tree.iter().any(|entry| entry.path == root.join(name)),
+                "{name}"
+            );
+        }
+        // 待機キューの受付と同じ基準の捕捉・照合・削除権の事前確認が通る。
+        let snapshot = Snapshot::capture(&root, true)?;
+        snapshot.verify()?;
+        snapshot.probe()?;
+        snapshot.matches_tree(&tree)?;
+        // 外部入力（利用者の指定）としては従来どおり拒否する。
+        assert!(path::file_delete_absolute(&root.join("dot.")).is_err());
+        assert!(path::absolute(&root.join("space ")).is_err());
+        Ok(())
+    }
+    #[test]
+    fn trailing_name_children_match_across_sync_and_permanent_paths() -> Result<()> {
+        let _serial = PERMANENT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (base, root) = trailing_name_tree("trailing-paths")?;
+        let config = case_sensitive_config(&base)?;
+        // 同期削除のdry-runはゴミ箱移動として受理する。
+        let dry = delete(&config, std::slice::from_ref(&root), true, true, None, None)?;
+        assert_eq!(dry.items[0].status, "would_recycle", "{:?}", dry.items[0]);
+        // 永久削除（サイズ超過・即時削除ボリュームの経路）も同じツリーを捕捉して削除できる。
+        let mut prepared = prepare(&config, &root, true, true)?
+            .ok_or_else(|| anyhow::anyhow!("Missing trailing-name fixture root"))?;
+        let mut started = false;
+        permanent_delete(
+            &config,
+            &mut prepared,
+            true,
+            None,
+            &mut started,
+            &PermanentState::default(),
+            None,
+        )?;
+        assert!(started);
+        assert!(!root.exists());
+        // 同期削除の実行も成功で終わる。ゴミ箱へ移すか、ボリュームが即時削除の設定なら
+        // 固定削除へ進むかは環境で決まるため、どちらも成功として受け、どちらだったかを出力する。
+        let (_base, recycled) = trailing_name_tree("trailing-recycle")?;
+        let result = delete(
+            &config,
+            std::slice::from_ref(&recycled),
+            false,
+            true,
+            None,
+            None,
+        )?;
+        eprintln!(
+            "trailing-name sync delete status: {}",
+            result.items[0].status
+        );
+        assert!(
+            matches!(
+                result.items[0].status.as_str(),
+                "recycled" | "permanently_deleted"
+            ),
+            "{:?}",
+            result.items[0]
+        );
+        assert!(!recycled.exists());
+        Ok(())
+    }
+    #[test]
+    fn deep_capture_keeps_handles_linear_in_depth() -> Result<()> {
+        const DEPTH: usize = 512;
+        let _serial = PERMANENT_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = fixture("deep-capture")?;
+        let root = base.join("root");
+        let mut leaf = verbatim(&root);
+        std::fs::create_dir(&leaf)?;
+        for _ in 0..DEPTH {
+            leaf.push("d");
+            std::fs::create_dir(&leaf)?;
+        }
+        std::fs::write(leaf.join("leaf.txt"), b"leaf")?;
+        let start = native::handle_count::reset_peak();
+        let mut tree = vec![];
+        capture_tree(&root, true, &mut tree, usize::MAX, None)?;
+        assert_eq!(tree.len(), DEPTH + 2);
+        // 捕捉済みentryの元handle、各階層の列挙handle、rootの祖先の固定だけを同時に開く。
+        let ancestors = path::components(&root)?.len();
+        let peak = native::handle_count::peak() - start;
+        assert!(
+            peak <= tree.len() + DEPTH + 1 + ancestors + 8,
+            "peak handles {peak} for depth {DEPTH}"
+        );
+        drop(tree);
+        // 同じ深いツリーを永久削除の経路で消し、fixtureを片付ける。
+        let config = case_sensitive_config(&base)?;
+        let mut prepared = prepare(&config, &root, true, true)?
+            .ok_or_else(|| anyhow::anyhow!("Missing deep fixture root"))?;
+        let mut started = false;
+        permanent_delete(
+            &config,
+            &mut prepared,
+            true,
+            None,
+            &mut started,
+            &PermanentState::default(),
+            None,
+        )?;
+        assert!(!root.exists());
         Ok(())
     }
     #[test]

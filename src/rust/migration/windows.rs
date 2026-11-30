@@ -336,6 +336,9 @@ pub fn migrate(
                 }
                 let path = metadata.join(&name);
                 let candidate = (|| -> Result<Target> {
+                    // 列挙した名前にも従来の厳しい規則をかける。末尾の`.`・空白の候補は、
+                    // 後段の削除（`absolute`）で失敗してdry-runと食い違うため、見つけた時点で保持する。
+                    path::absolute(&path)?;
                     let handle = inspect(&path)?.context("Legacy candidate disappeared.")?;
                     let target = Target {
                         path: path.clone(),
@@ -528,6 +531,20 @@ mod tests {
     use super::*;
 
     // テスト用の外部TEMP配下に一意の通常ディレクトリを作る。リポジトリ内には作らない。
+    /// 末尾が`.`・空白の名前は通常のWin32パスでは辿れないため、`\\?\`付きの絶対パスで確実に片付ける。
+    struct RemoveVerbatim(PathBuf);
+    impl Drop for RemoveVerbatim {
+        fn drop(&mut self) {
+            let result = std::fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
+            if let Err(error) = result {
+                // テストが失敗している最中の二重panicは避ける。
+                if !std::thread::panicking() {
+                    panic!("fixture cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
     fn fixture_directory(label: &str) -> PathBuf {
         let parent = std::env::temp_dir();
         assert!(parent.is_absolute());
@@ -593,5 +610,43 @@ mod tests {
         delete_gate_handle(&gate, lease, raw).unwrap();
         assert!(inspect(&gate).unwrap().is_none());
         drop(external);
+    }
+
+    /// 中央フォルダーの予約名候補が末尾のピリオド・空白を持つ場合、dry-runも実行も`retained`になる。
+    #[test]
+    fn central_candidates_with_trailing_dot_or_space_are_retained_in_dry_run_and_apply() {
+        let directory = fixture_directory("trailing-candidates");
+        let _cleanup = RemoveVerbatim(directory.clone());
+        let metadata = directory.join("metadata");
+        // 従来の規則だけが拒否する名前にするため、候補とその親は検証を通る非公開の作りにする。
+        drop(security::create_private_directory(&metadata).unwrap());
+        for name in [".legacy-file-migration-dot.", ".legacy-file-migration-space "] {
+            let plain = metadata.join("plain-candidate");
+            drop(security::create_private_file(&plain).unwrap());
+            // `\\?\`形で改名し、Win32の名前変換を通さず末尾の`.`・空白を残す（ACLは改名で保たれる）。
+            let renamed = format!(r"\\?\{}", metadata.join(name).display());
+            std::fs::rename(&plain, renamed).unwrap();
+        }
+        let config = Config {
+            path: directory.join("config.json"),
+            data: crate::config::ConfigData {
+                backup_directory: metadata.to_string_lossy().into(),
+                ..Default::default()
+            },
+        };
+        for apply in [false, true] {
+            let mut result = MigrationResult::default();
+            migrate(&config, apply, true, false, &mut result).unwrap();
+            for suffix in ["dot.", "space "] {
+                let name = format!(".legacy-file-migration-{suffix}");
+                let operation = result
+                    .operations
+                    .iter()
+                    .find(|x| x.path.as_deref().is_some_and(|p| p.ends_with(&name)))
+                    .unwrap_or_else(|| panic!("apply={apply}: {name} missing"));
+                assert_eq!(operation.status, "retained", "apply={apply}: {name}");
+            }
+            assert!(!result.complete);
+        }
     }
 }

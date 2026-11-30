@@ -41,8 +41,10 @@ fn upper(value: &str) -> String {
 pub fn ordinal_ignore_case(left: &str, right: &str) -> bool {
     upper(left) == upper(right)
 }
+/// 固定handleで開く`\\?\`形の名前を作る。列挙で得た子の名前も完全一致で開けるよう
+/// [`path::fixed_absolute`]で検査する。利用者の入力は呼出元が外部入力用の規則で先に検査する。
 pub fn win32_path(path: &Path) -> Result<Vec<u16>> {
-    let value = path::file_system_absolute(path)?;
+    let value = path::fixed_absolute(path)?;
     wide(OsStr::new(&format!("\\\\?\\{}", value.display())))
 }
 
@@ -56,6 +58,8 @@ impl OwnedHandle {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error().into());
         }
+        #[cfg(test)]
+        handle_count::opened();
         Ok(Self(raw))
     }
     pub fn raw(&self) -> HANDLE {
@@ -63,14 +67,47 @@ impl OwnedHandle {
     }
     pub fn into_raw(self) -> HANDLE {
         let owned = std::mem::ManuallyDrop::new(self);
+        #[cfg(test)]
+        handle_count::closed();
         owned.0
     }
 }
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
+        #[cfg(test)]
+        handle_count::closed();
         unsafe {
             CloseHandle(self.0);
         }
+    }
+}
+/// テスト用に、現在のスレッドが保持する`OwnedHandle`の数と最大値を数える。
+/// 他のテストスレッドの影響を受けないようスレッドごとに数える。
+#[cfg(test)]
+pub(crate) mod handle_count {
+    use std::cell::Cell;
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(super) fn opened() {
+        let live = LIVE.with(|x| {
+            x.set(x.get() + 1);
+            x.get()
+        });
+        PEAK.with(|x| x.set(x.get().max(live)));
+    }
+    pub(super) fn closed() {
+        LIVE.with(|x| x.set(x.get().saturating_sub(1)));
+    }
+    /// 最大値を現在の保持数へ戻し、その保持数を返す。
+    pub(crate) fn reset_peak() -> usize {
+        let live = LIVE.with(Cell::get);
+        PEAK.with(|x| x.set(live));
+        live
+    }
+    pub(crate) fn peak() -> usize {
+        PEAK.with(Cell::get)
     }
 }
 
@@ -263,7 +300,8 @@ pub fn final_path(handle: HANDLE) -> Result<PathBuf> {
     if length >= buffer.len() {
         bail!("Filesystem path exceeds supported length");
     }
-    path::file_system_absolute(Path::new(&String::from_utf16(&buffer[..length])?))
+    // OSが返した実名なので列挙名と同じ規則で受ける。外部入力の対象では呼出元が改めて検査する。
+    path::fixed_absolute(Path::new(&String::from_utf16(&buffer[..length])?))
 }
 
 fn scan_directory_names(handle: HANDLE, mut visit: impl FnMut(String)) -> Result<()> {
@@ -699,7 +737,7 @@ pub fn validate_stream_name(name: &str) -> Result<()> {
 }
 pub fn open_hardlink_stream_guard(path: &Path, name: &str, execute: bool) -> Result<OwnedHandle> {
     validate_stream_name(name)?;
-    let path = path::file_system_absolute(path)?;
+    let path = path::fixed_absolute(path)?;
     let name = wide(OsStr::new(&format!(
         "\\\\?\\{}:{name}:$DATA",
         path.display()

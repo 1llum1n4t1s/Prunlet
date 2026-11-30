@@ -15,6 +15,47 @@ pub fn file_system_absolute(path: &Path) -> Result<PathBuf> {
 pub fn validate_local_path(path: &Path) -> Result<PathBuf> {
     absolute(path)
 }
+/// 固定handleで開く名前（`\\?\`形の完全一致）の検査。
+///
+/// 利用者が指定するパスは`absolute`・`file_delete_absolute`で外部入力用の名前規則に通してから渡す。
+/// ここではOSの列挙や`GetFinalPathNameByHandleW`が返した名前を、そのまま完全一致で開けるように、
+/// ドライブ絶対パスであること、パス区切り・コロン・NUL・空成分・`.`/`..`の拒否と長さの上限だけを課す。
+/// 末尾のピリオド・空白や`<>"|`などはWin32の名前変換を通らない`\\?\`形では別の実体を指さないため拒否しない。
+pub fn fixed_absolute(path: &Path) -> Result<PathBuf> {
+    let input = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Path is not valid Unicode"))?;
+    let text = input
+        .strip_prefix("\\\\?\\")
+        .unwrap_or(input)
+        .replace('/', "\\");
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+        || text[2..].contains([':', '\0'])
+    {
+        bail!("Use an absolute local drive path without ADS, UNC, or device syntax");
+    }
+    let trimmed = text.trim_end_matches('\\');
+    let text = if trimmed.len() == 2 {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    };
+    if text.len() > 3
+        && text[3..]
+            .split('\\')
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        bail!("Invalid path component");
+    }
+    if text.encode_utf16().count() > 32760 {
+        bail!("Path is too long");
+    }
+    Ok(PathBuf::from(text))
+}
 fn normalize(path: &Path, allow_reserved: bool, allow_leaf: bool) -> Result<PathBuf> {
     let input = path
         .to_str()
@@ -156,8 +197,10 @@ pub(crate) fn external_test_temp() -> Result<PathBuf> {
     let temp = std::env::var_os("TEMP").ok_or_else(|| anyhow::anyhow!("TEMP is required"))?;
     external_verification_path(Path::new(&temp))
 }
+/// 祖先の固定に使う成分の列。名前は列挙で得た子の名前でもあり得るため[`fixed_absolute`]で検査する。
+/// 利用者の入力は呼出元が先に外部入力用の規則で検査する（`resolve`・`normalize_paths`）。
 pub fn components(path: &Path) -> Result<Vec<PathBuf>> {
-    let path = file_system_absolute(path)?;
+    let path = fixed_absolute(path)?;
     let text = path.to_str().unwrap();
     let mut result = vec![PathBuf::from(&text[..3])];
     let mut current = text[..3].to_owned();
@@ -224,6 +267,13 @@ pub fn resolve(path: &Path, allow_missing: bool, allow_reserved_leaf: bool) -> R
                     bail!("Reparse or non-directory ancestor is not permitted");
                 }
                 actual = handle.final_path()?;
+                // 解決先（8.3名の展開など）にも入力と同じ外部入力用の名前規則を課す。
+                // `final_path`は列挙名用の緩い規則で返すため、ここで従来の検査を維持する。
+                if index + 1 < parts.len() || !allow_reserved_leaf {
+                    absolute(&actual)?;
+                } else {
+                    file_delete_absolute(&actual)?;
+                }
                 let parent = if id.is_directory() {
                     actual.as_path()
                 } else {

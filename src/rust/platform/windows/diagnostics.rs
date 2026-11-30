@@ -25,7 +25,11 @@ pub fn observe_users(target: &Path) -> Result<String> {
         );
     }
     if !identity.is_directory() {
-        if restart_manager(target, &mut observations).is_err() {
+        // Restart Managerへは`\\?\`なしの名前で渡るため、Win32の名前変換で変わる名前
+        // （末尾の`.`・空白など。外部入力用の規則が拒否する名前）は別の実体の保持元を返しうる。照会しない。
+        if path::absolute(target).is_err() {
+            notes.push("Restart Manager skipped: the name changes under Win32 normalization");
+        } else if restart_manager(target, &mut observations).is_err() {
             notes.push("Restart Manager unavailable");
         }
     } else {
@@ -258,5 +262,43 @@ fn restart_manager(target: &Path, observations: &mut Vec<String>) -> Result<()> 
             }
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 末尾が`.`の名前は通常のWin32パスでは辿れないため、`\\?\`付きの絶対パスで確実に片付ける。
+    struct RemoveVerbatim(std::path::PathBuf);
+    impl Drop for RemoveVerbatim {
+        fn drop(&mut self) {
+            let result = std::fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
+            if let Err(error) = result {
+                // テストが失敗している最中の二重panicは避ける。
+                if !std::thread::panicking() {
+                    panic!("fixture cleanup failed: {error}");
+                }
+            }
+        }
+    }
+
+    /// 末尾が`.`の名前は、Win32の名前変換で別の実体（`foo.`に対する`foo`）を指すため、
+    /// Restart Managerを照会せず、照会しなかったことを診断に注記する。
+    #[test]
+    fn restart_manager_is_skipped_for_names_changed_by_win32_normalization() {
+        let base = std::env::temp_dir().join(format!(
+            "prunlet-diagnostics-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let _cleanup = RemoveVerbatim(base.clone());
+        let dotted = base.join("foo.");
+        std::fs::write(format!(r"\\?\{}", dotted.display()), b"x").unwrap();
+        let text = observe_users(&dotted).unwrap();
+        assert!(text.contains("Restart Manager skipped"), "{text}");
+        let plain = base.join("foo");
+        std::fs::write(&plain, b"x").unwrap();
+        let text = observe_users(&plain).unwrap();
+        assert!(!text.contains("Restart Manager skipped"), "{text}");
     }
 }
