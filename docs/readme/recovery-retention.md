@@ -1,7 +1,0 @@
-# Retention and automatic cleanup of recovery data
-
-`retentionDays` (default 7 days) and `maxRecoveryBytes` (default 1 GiB) apply only to registry snapshots. Windows retains and cleans up the Recycle Bin, and Prunlet does not include it in capacity, retention or purge.
-
-If an old configuration has no capacity-migration marker, or one below 1, the latest installation updates `maxRecoveryBytes` to 1 GiB once. A capacity changed by the user afterwards is kept.
-
-`operations` lists registry operation IDs; a record that cannot be read is listed with `lifecycleState` `unreadable` and an `error` instead of failing the whole list. A record you explicitly acknowledged with `registry-acknowledge` is listed with `lifecycleState` `acknowledged` while it still matches the acknowledgement: it counts toward the capacity, is never cleaned up, and cannot be restored or purged; if the record changes, run `registry-acknowledge` again to rebind it, or to retire the acknowledgement once the record is settled (see [unknown results](registry-restoration.md#releasing-a-stop-caused-by-an-unknown-result)). `purge <registry-operation-id> [--dry-run | --apply]` and `maintain [--dry-run | --apply] [--audit-records]` are also registry-only. Without options they only inspect. Before deletion, and in explicit and scheduled maintenance, protected records are inspected and the retention conditions applied. Ambiguous records and snapshots that cannot be verified are preserved.
