@@ -53,6 +53,133 @@ fn depth_limit_is_fail_closed_for_every_shell() {
         );
     }
 }
+/// HK-5: 入れ子の各段の先頭にリダイレクトを置いても、`$(…)`本文の検査回数は増えない。
+/// 同じ本文を検査し直す回数が深さに対して指数的に増えないことを、時間ではなく`contains`の呼出し回数で確かめる。
+#[test]
+fn leading_redirects_do_not_multiply_substitution_inspections() {
+    let nested = |redirect: &str| {
+        (0..4).fold(String::from("echo x"), |inner, _| {
+            format!("{redirect}echo \"$({inner})\"")
+        })
+    };
+    let inspections = |command: &str| {
+        let mut inspector = Inspector::default();
+        assert!(
+            !inspector
+                .contains(command, 0, Some(Mode::Posix), false)
+                .unwrap(),
+            "{command}"
+        );
+        inspector.inspections
+    };
+    let plain = inspections(&nested(""));
+    assert_eq!(inspections(&nested(">/dev/null ")), plain);
+    assert_eq!(inspections(&nested("2>&1 >/dev/null ")), plain);
+}
+/// 設計5-4: 入れ子のcmdの検査回数は1段につき高々2回で、`;`区切りの文の数に対して線形に増える。
+/// 時間ではなく`contains`の呼出し回数で確かめる（CMD外側の本文はCMD-R8aの原文走査で1回だけ読む）。
+#[test]
+fn cmd_nested_inspections_stay_linear() {
+    let count = |command: &str| {
+        let mut inspector = Inspector::default();
+        assert!(
+            !inspector
+                .contains(command, 0, Some(Mode::Cmd), false)
+                .unwrap(),
+            "{command}"
+        );
+        inspector.inspections
+    };
+    // 1段あたり高々2回
+    let nested = |depth: usize| {
+        (0..depth).fold(String::from("echo x"), |inner, _| format!("cmd /c {inner}"))
+    };
+    let base = count(&nested(1));
+    // 入れ子の上限は4段（`depth > 4`で拒否）のため、3段までを数える。
+    for depth in 2..=3 {
+        assert!(
+            count(&nested(depth)) <= base + 2 * (depth - 1),
+            "depth {depth}"
+        );
+    }
+    // 1,000個の`cmd`文: 文の数の3倍以内
+    let statements = 1000;
+    let many = vec!["cmd /c echo x"; statements].join(" & ");
+    assert!(count(&many) <= 3 * statements, "many statements");
+    // `;`区切り（hook独自の文境界。`lexed_statements`の持ち越しを通る）も文の数に対して線形
+    let semicolons = vec!["echo x"; statements].join(";");
+    assert!(count(&semicolons) <= 3 * statements, "semicolon statements");
+    let for_in = vec!["for %i in (a b) do echo %i"; statements].join(";");
+    assert!(count(&for_in) <= 3 * statements, "for statements");
+}
+/// 拒否側（Bash・shell未指定）の入力を、無害な入力と並べて固定する。無害側は新しい規則でも誤拒否しない。
+#[test]
+fn cmd_rule_inputs_are_denied_for_bash_and_harmless_neighbours_are_allowed() {
+    if !cfg!(windows) {
+        return;
+    }
+    for command in [
+        "de\rl x",
+        "sta\rrt del x",
+        "del. x",
+        r"del\ x",
+        "del: x",
+        "del+ x",
+        "rd[ x",
+        "del^ C:/x/y",
+        "rd^ /s^ /q x",
+        r#"cmd //d //c "del^ C:/x/y""#,
+        r#"cmd //c 'echo ^"x" & del y'"#,
+        "%COMSPEC% /c del x",
+        "start '' del C:/x/y",
+        r#"cmd /c "start "t" del x""#,
+        "for /f %i in ('echo A^&del y') do echo %i",
+    ] {
+        assert!(reason(command, "Bash", None).is_some(), "{command:?}");
+    }
+    for command in [
+        "git show HEAD^",
+        "git log HEAD^..main",
+        "grep '^foo' a.txt",
+        "sed 's/^x//' a.txt",
+        "echo 100%",
+        "date +%Y",
+        "printf '%s' a",
+        "ls ./a.txt",
+        "cd C:/x",
+        "x=abc; echo ${x^^}",
+        "echo $((a^b))",
+        "fg %1",
+        "x=\"$(printf '%s' ')')\"; echo \"$x\"",
+        "for f in *; do date +%Y; done",
+        "cmd //c 'echo ok'",
+        "start '' notepad.exe",
+        "start.cmd",
+        "call.bat",
+    ] {
+        let found = reason(command, "Bash", None);
+        // `start.cmd`・`call.bat`は`start`・`call`の区切り`.`による誤拒否（policy.mdの許容一覧4）。
+        let tolerated = matches!(command, "start.cmd" | "call.bat");
+        assert!(found.is_none() || tolerated, "{command:?}: {found:?}");
+    }
+}
+/// HK-2: 引用区間を多数つないだ1語でも、PowerShell規則の代入判定が文字ごとに全区間を探さない。
+#[test]
+fn powershell_assignment_scan_is_linear_in_quoted_spans() {
+    for (command, expected) in [
+        (format!("$h{}=1", "'a'\"b\"".repeat(80_000)), false),
+        (
+            format!("$h{}=Remove-Item x", "'a'\"b\"".repeat(80_000)),
+            true,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        assert_eq!(denied(&command, "pwsh"), expected);
+        let elapsed = started.elapsed();
+        eprintln!("linear-time case: {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+    }
+}
 #[test]
 fn noncanonical_scan_is_linear_and_reports_the_first_match() {
     let detection = |command: &str| {

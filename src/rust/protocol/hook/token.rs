@@ -53,6 +53,9 @@ pub(super) struct Token {
     /// 引用ごとの区間（`text`内のbyte offset。開始は含み、終了は含まない）。閉じていない引用の終了は`usize::MAX`で、
     /// `text`の末尾として読む。PowerShellの代入先で、引用内の`=`・`[`・`]`を演算子・添字と取り違えないために使う。
     pub(super) quoted_spans: Vec<(usize, usize)>,
+    /// 字句解析した元の文字列での語の開始位置（文字単位）。語を組み替えた語（`Token::new`）は`usize::MAX`。
+    /// CMD規則の`start`の文を元の文字列から取り直すのに使う。
+    pub(super) pos: usize,
 }
 impl Token {
     pub(super) fn new(text: impl Into<String>) -> Self {
@@ -75,6 +78,7 @@ impl Token {
             brace: false,
             redirect: false,
             quoted_spans: Vec::new(),
+            pos: usize::MAX,
         }
     }
     /// 語全体が1つの単一引用だけでできたPowerShellの静的リテラルか（`'...'`、`''`は`'`）。

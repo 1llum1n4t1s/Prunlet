@@ -249,7 +249,9 @@ fn verify_script_regression_cases_match_expectations() {
         ("reg/?", Some("cmd.exe"), true, true),
         // 誤拒否してはいけない形。`=` `,` `;` `/`は実行名とcmdのswitch位置以外では通常の文字として扱う。
         (r#"cmd /k echo hi/there"#, Some("cmd.exe"), true, true),
-        ("cmd /c echo a;b", Some("cmd.exe"), true, true),
+        // 許可制（設計4節の許容誤拒否）: 入れ子のcmdの本文の引用外の`;`は、フック独自の文境界を本文が越えるため
+        // 単純な形ではなくなり、CMD-R8aで拒否する（以前は通っていた）。`&&`か改行で書けば通る。
+        ("cmd /c echo a;b", Some("cmd.exe"), false, false),
         ("echo ok;cmd /c echo hi", Some("cmd.exe"), true, true),
         ("set X=1", Some("cmd.exe"), true, true),
         ("if a==b echo x", Some("cmd.exe"), true, true),
@@ -353,10 +355,12 @@ fn verify_script_regression_cases_match_expectations() {
         (r#"cmd /d /c "del <FILE>" x"#, Some("cmd.exe"), false, false),
         (r#"cmd //d //c "del <FILE>" x"#, None, false, false),
         ("@echo off", Some("cmd.exe"), true, true),
+        // 許可制（設計4節の許容誤拒否）: `for /f`のコマンド集合（`'…'`・`` `…` ``）は、子のcmd.exeが読み直す文字列を
+        // 本文ごと読まずにCMD-R9で拒否する（以前は無害な本文を通していた）。ファイル・引用の集合は通る。
         (
             "for /f %i in ('dir /b') do echo %i",
             Some("cmd.exe"),
-            true,
+            false,
             false,
         ),
         (
@@ -366,17 +370,72 @@ fn verify_script_regression_cases_match_expectations() {
             true,
         ),
     ];
+    // 最初の不一致で止めず、全ケースの不一致を集めて報告する（期待値の見直しを1回で済ませるため）。
+    let mut mismatches = Vec::new();
     for (command, shell, pass, bash_pass) in cases {
         let command = command.replace("<FILE>", file);
         let actual = reason(&command, "exec_command", shell);
-        assert_eq!(
-            actual.is_none(),
-            pass,
-            "exec_command {shell:?}: {command}: {actual:?}"
-        );
+        if actual.is_none() != pass {
+            let rule = actual.as_deref().and_then(|r| r.split("(CMD-").nth(1)).unwrap_or("");
+            mismatches.push(format!("exec_command {shell:?}: {command} (CMD-{rule:.4}): {}", actual.is_some()));
+        }
         if cfg!(windows) {
             let actual = reason(&command, "Bash", None);
-            assert_eq!(actual.is_none(), bash_pass, "Bash: {command}: {actual:?}");
+            if actual.is_none() != bash_pass {
+                mismatches.push(format!("Bash: {command}: denied={}", actual.is_some()));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "不一致 {}件:\n{}", mismatches.len(), mismatches.join("\n"));
+}
+
+// docs/agents/hook-cmd-rules.mdの「例」の節のうち、他のテストに同じ文字列が無いものを規則IDと対にして固定する。
+// 文書の例とテストの文字列が離れないようにするための表で、doccheckが例の一致を確かめる。
+// `CMD-R7`は`R7a`・`R7b`の総称で、引用符を作れる置換と`%CMDCMDLINE`の拒否（通過は`%X:~0,1%`・`%X:a=b%`）を指す。
+#[test]
+fn documented_cmd_rule_examples_keep_their_rule_ids() {
+    // (文字列, 規則ID, shell（"bash"はBashツール）, 拒否か)
+    let cases: &[(&str, &str, &str, bool)] = &[
+        (r"%COMSPEC:\=\% /c del x", "CMD-R3", "cmd.exe", true),
+        (r#""%COMSPEC% " /c del x"#, "CMD-R3", "cmd.exe", true),
+        (r"call %^COMSPEC% /c del x", "CMD-R9", "cmd.exe", true),
+        (r#"start "" "https://x/?a=1&b=2""#, "CMD-R6", "bash", true),
+        ("echo %X:~0,1%", "CMD-R7a", "cmd.exe", false),
+        ("echo %X:a=b%", "CMD-R7a", "cmd.exe", false),
+        (r#"echo %CMDCMDLINE:~-7,6% "&del y""#, "CMD-R7b", "cmd.exe", true),
+        (r#"cmd /c "echo a & del x""#, "CMD-R8a", "cmd.exe", true),
+        (r#"cmd //c "cd /d C:\x && dir""#, "CMD-R8a", "cmd.exe", true),
+        (r#"cmd /c "dir | findstr a""#, "CMD-R8a", "cmd.exe", true),
+        (r#"cmd /c "set PATH=C:\a;C:\b""#, "CMD-R8a", "cmd.exe", true),
+        ("cmd /c dir $HOME", "CMD-R8b", "pwsh", true),
+        (r#"cmd //c /usr "a b&del y&rem""#, "CMD-R8a", "bash", true),
+        ("cmd /c echo $HOME", "CMD-R8b", "bash", true),
+        ("call ^^^del x", "CMD-R9", "cmd.exe", true),
+        ("if 1==1=del x", "CMD-R9", "cmd.exe", true),
+        ("echo for & echo /f it's", "CMD-R9", "cmd.exe", true),
+        ("Start-Process 'cmd.exe\\.' '/c del x'", "CMD-R11", "pwsh", true),
+        ("Start-Process -FilePath:(Get-Command cmd) -ArgumentList '/c del x'", "CMD-R11", "pwsh", true),
+        ("for /f %i in (;'echo A^&del y') do @echo %i", "CMD-R9", "cmd.exe", true),
+        (r#"for /f "tokens=*" %i in ('git rev-parse HEAD') do @echo %i"#, "CMD-R9", "cmd.exe", true),
+        ("echo ver | cmd", "CMD-R10", "cmd.exe", true),
+        ("start cmd", "CMD-R10", "cmd.exe", true),
+        (r#"./b.bat "50%""#, "CMD-R11", "bash", true),
+        ("./b.bat a b", "CMD-R11", "bash", false),
+        ("Start-Process notepad.exe", "CMD-R11", "pwsh", false),
+    ];
+    for &(command, rule, shell, deny) in cases {
+        let actual = if shell == "bash" {
+            if !cfg!(windows) {
+                continue;
+            }
+            reason(command, "Bash", None)
+        } else {
+            reason(command, "exec_command", Some(shell))
+        };
+        assert_eq!(actual.is_some(), deny, "{rule} {shell}: {command}: {actual:?}");
+        // R3は動的な実行名の文言で拒否し、規則IDは出さない。ほかの拒否は規則IDを含む。
+        if deny && rule != "CMD-R3" {
+            assert!(actual.unwrap().contains(rule), "{rule} {shell}: {command}");
         }
     }
 }

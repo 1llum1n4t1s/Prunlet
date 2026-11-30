@@ -727,6 +727,17 @@ fn lexer_rework_regressions_and_false_rejections_are_fixed() {
     ] {
         linear(&many, false);
     }
+    // HK-1: 同じ行に引用外のヒアドキュメント演算子が多数あっても、演算子ごとに行頭から走査し直さない。
+    linear(&format!("cat {}\nE\necho ok", "<<E ".repeat(50_000)), false);
+    // 静的な出力先へ書く`cat`が多数のヒアドキュメントを受け取っても、文のdata sink判定を繰り返さない。
+    linear(
+        &format!(
+            "cat >/tmp/out {}\n{}echo ok",
+            "<<'E' ".repeat(30_000),
+            "E\n".repeat(30_000)
+        ),
+        false,
+    );
     for allowed in [
         // F-1: `<<<`はヒアストリングで、ヒアドキュメントの終端語を読まない。
         "count=\"$(wc -l <<< \"$lines\")\"",

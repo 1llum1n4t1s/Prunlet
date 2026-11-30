@@ -172,7 +172,13 @@ impl Inspector {
         }
         Ok(false)
     }
-    pub(super) fn noncanonical(&mut self, w: &[Token], depth: usize) -> Result<bool> {
+    /// `expanded`は、語の`$(…)`を同じ深さの呼出し元が検査済みか（`Inspector::command_from`参照）。
+    pub(super) fn noncanonical(
+        &mut self,
+        w: &[Token],
+        depth: usize,
+        expanded: bool,
+    ) -> Result<bool> {
         let mut parts = Vec::<String>::new();
         let (mut wrapper_seen, mut executable_position, mut output_only, mut in_backtick) =
             (false, true, false, false);
@@ -241,7 +247,7 @@ impl Inspector {
                 executable_position = false;
             }
             let expandable = in_backtick || word.backticks > 0 || word.subexpression;
-            if word.subexpression && self.expanded(&word.text, depth)? {
+            if word.subexpression && !expanded && self.expanded(&word.text, depth)? {
                 return Ok(true);
             }
             if in_backtick || word.backticks > 0 {
@@ -365,8 +371,17 @@ fn assignment_operator(w: &[Token], i: usize) -> Option<(usize, usize)> {
     let (mut depth, mut unmatched, mut connected) = (0i32, false, true);
     let mut found = None;
     for (j, t) in w.iter().enumerate().skip(i) {
+        // 引用区間は開始位置の昇順に記録される（字句解析が語の末尾で開く）。文字を進めながら、開始済みの区間の
+        // 終わりの最大値を持てば、文字ごとに全区間を探さずに`in_quoted_span`と同じ判定ができる（線形）。
+        let (mut next_span, mut covered_until) = (0usize, 0usize);
         for (pos, c) in t.text.char_indices() {
-            if in_quoted_span(t, pos) {
+            while let Some(&(start, end)) = t.quoted_spans.get(next_span)
+                && start <= pos
+            {
+                covered_until = covered_until.max(end.min(t.text.len()));
+                next_span += 1;
+            }
+            if pos < covered_until {
                 continue;
             }
             match c {

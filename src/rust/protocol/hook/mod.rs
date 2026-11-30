@@ -70,6 +70,7 @@ fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
         let mut inspection = Inspector {
             admin_cli: cli.to_string_lossy().into_owned(),
             admin_config: config.to_string_lossy().into_owned(),
+            shell_unspecified: name != "Bash" && mode.is_none(),
             ..Inspector::default()
         };
         if inspection
@@ -87,6 +88,7 @@ fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
     // shell不明時の候補注記とEncodedCommandへの変換案内を付けない。
     let standalone_encoded = inspection.standalone_encoded;
     let deletion = inspection.deletion;
+    let cmd_rule = inspection.cmd_rule;
     let mut reason = inspection.detection.unwrap_or_else(|| {
         "Prunlet rejected this command because an invocation could not be safely classified.".into()
     });
@@ -103,6 +105,10 @@ fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
             cli_quote(&executable),
             cli_quote(&config)
         ));
+        // CMD-R6〜R11の拒否は、cmd.exeが読み直す文字列を保守的に読む規則による。直し方を添える。
+        if cmd_rule {
+            reason.push_str(" This rejection comes from the CMD interpretation rules, which accept only simple forms of text that cmd.exe re-reads (nested cmd /c, for /f command sets, start, .bat/.cmd files). Keep deletions on the Prunlet CLI and run other Windows operations from PowerShell (the PowerShell tool, or exec_command with shell=pwsh).");
+        }
         reason.push_str(setup_hint(cli));
         return Ok(deny(&reason));
     }

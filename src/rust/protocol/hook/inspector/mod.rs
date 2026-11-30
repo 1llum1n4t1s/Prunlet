@@ -22,6 +22,12 @@ pub(super) struct Inspector {
     /// いまのshell規則が明示されたものか（hookのshell指定・`cmd /c`等の本文）。
     /// shell不明で候補の規則を順に当てている間はfalse。CMD規則の`=`での実行名打切りに使う。
     pub(super) explicit: bool,
+    /// shellを指定できるツール（Bash以外）でshellが未指定か。`call=…`等をPOSIXの代入として通さない判定に使う
+    /// （Bashツールの入力は、従来どおり代入として通す）。
+    pub(super) shell_unspecified: bool,
+    /// いま字句解析している文字列（文字単位）。CMD規則の`start`の文を、語の位置（`Token::pos`）から
+    /// 元の文字列で取り直すのに使う。入れ子の本文を検査している間は、その本文を指す。
+    pub(super) source: Vec<char>,
     pub(super) detection: Option<String>,
     pub(super) posix_script: bool,
     /// 入力全体が単独の静的EncodedCommandで、復号本文をPowerShellとして確定検査したか。
@@ -37,6 +43,14 @@ pub(super) struct Inspector {
     /// 字句解析の読みの系統（`LexOptions::legacy`）。`None`は最上位で、新しい読みと従来の読みの両方で検査する。
     /// 入れ子の本文（`$(…)`・wrapperの本文）は外側の読みの系統を引き継ぎ、読みの数を深さごとに増やさない。
     pub(super) reading: Option<bool>,
+    /// CMD-R3: 検査中の文でCMD形の`set`定義（`set X=…`）を見たか。`;`は文を区切らないため、`set PATH=x;%PATH%`の
+    /// `;`で割れた後ろの語は`set`の値の続きで実行名ではない。`;`以外の文境界で戻す。
+    pub(super) cmd_set_pending: bool,
+    /// CMD-R7〜R11で拒否したか。拒否文にcmd.exeの読みに関する案内（削除はPrunlet CLI、ほかのWindows操作はPowerShell）を足す印。
+    pub(super) cmd_rule: bool,
+    /// テスト用: `contains`を呼んだ回数。時間ではなく回数で、同じ本文を検査し直していないかを確かめる（HK-5）。
+    #[cfg(test)]
+    pub(super) inspections: usize,
 }
 impl Inspector {
     fn detected(&mut self, reason: &str, token: &str) -> bool {
@@ -55,6 +69,15 @@ impl Inspector {
         }
         true
     }
+    /// CMD-R6〜R11の拒否。規則IDを理由に添え、拒否文へcmd.exeの読みに関する案内を足す印（`cmd_rule`）を立てる。
+    /// 長い本文を理由へ載せないよう、検知した語は先頭120文字までにする。
+    fn detected_cmd(&mut self, rule: &str, reason: &str, token: &str) -> bool {
+        if self.detection.is_none() {
+            self.cmd_rule = true;
+        }
+        let shown: String = token.chars().take(120).collect();
+        self.detected(&format!("{reason} ({rule})"), &shown)
+    }
     pub(super) fn contains(
         &mut self,
         script: &str,
@@ -62,6 +85,10 @@ impl Inspector {
         mode: Option<Mode>,
         strict: bool,
     ) -> Result<bool> {
+        #[cfg(test)]
+        {
+            self.inspections += 1;
+        }
         // 深さ上限を超えた本文は検査していないため、shell規則を問わず安全側に拒否する。
         if depth > 4 {
             return Ok(self.detected("inspection depth limit exceeded", &depth.to_string()));
@@ -154,8 +181,33 @@ impl Inspector {
         }
         Ok(false)
     }
-    /// 1つの読み（`options`）で字句解析し、文ごとに検査する。
+    /// 1つの読み（`options`）で字句解析し、文ごとに検査する。CMD規則では、検査の間`source`を`script`にする。
     fn lexed(
+        &mut self,
+        script: &str,
+        m: Mode,
+        depth: usize,
+        strict: bool,
+        options: LexOptions,
+        found: &mut LexFound,
+    ) -> Result<bool> {
+        if m != Mode::Cmd {
+            return self.lexed_statements(script, m, depth, strict, options, found);
+        }
+        // CMD-R7: 引用符を作れる置換（R7a）と`%CMDCMDLINE`（R7b）は、展開後の文字列を静的に決められない。
+        if let Some(rule) = cmd_forbidden_expansion(script) {
+            return Ok(self.detected_cmd(
+                rule,
+                "CMD environment variable expansion cannot be inspected",
+                script,
+            ));
+        }
+        let saved = std::mem::replace(&mut self.source, script.chars().collect());
+        let result = self.lexed_statements(script, m, depth, strict, options, found);
+        self.source = saved;
+        result
+    }
+    fn lexed_statements(
         &mut self,
         script: &str,
         m: Mode,
@@ -174,16 +226,66 @@ impl Inspector {
         }
         let mut words = Vec::new();
         let mut control = self.posix_script;
-        // CMD規則で、いま集めている文が`(`の直後から始まったか（`for /f … in ('del x')`）。
-        let mut after_paren = false;
+        // CMD-R9: `for /f`のコマンド集合を、文をまたいで文字の有無だけで判定する状態（CMDの読みだけで使う）。
+        let mut for_set = ForSet::default();
+        // 直前の`;`の前の文が`call`で終わったか（境界の処理を参照）。
+        let mut call_pending = false;
+        // 直前の`;`の前の文が`if`で終わったときの、`if`の語（`call_pending`と同じ形）。
+        let mut if_pending: Option<Token> = None;
         for token in tokens {
             if token.boundary {
+                // CMD-R9: `if;1==1 del x`・`for;/f %i in ('del x')`の`;`は、cmd.exeでは空白と同じで`if`・`for`の
+                // 文の続きになる。文を割ると後ろの語が離れるため、集めた語が`if`・`for`だけなら文を続ける。
+                if self.mode == Some(Mode::Cmd) && token.text == ";" && cmd_keyword_only(&words) {
+                    continue;
+                }
+                // CMD-R9: `1==1,call;^^^del x`のように、末尾が`call`の文に`;`で続く文は、cmd.exeでは`call`の
+                // 引数になり読み直される。続く文の最初の実行語に`^`があれば拒否する（拒否を足すだけの規則）。
+                if self.mode == Some(Mode::Cmd) {
+                    if self.call_pending_rejects(call_pending, &words) {
+                        return Ok(true);
+                    }
+                    let last_call = words
+                        .iter()
+                        .rev()
+                        .find(|t| !cmd_blank_word(t))
+                        .is_some_and(|t| cmd_keyword_part(&t.text, "call"));
+                    call_pending = token.text == ";" && (last_call || (words.is_empty() && call_pending));
+                }
+                // CMD-R9: 末尾が`if`の文に`;`で続く文（`@ if ;1==1 del x`）は、cmd.exeでは`if`の続きになる。
+                // 元の検査に加えて、`if`を前置きした語列も検査する（拒否を足すだけの規則）。
+                let previous_if = if_pending.take();
+                if self.mode == Some(Mode::Cmd) {
+                    if_pending = words
+                        .iter()
+                        .rev()
+                        .find(|t| !cmd_blank_word(t))
+                        .filter(|t| token.text == ";" && cmd_keyword_part(&t.text, "if"))
+                        .map(|t| Token {
+                            text: "if".into(),
+                            ..t.clone()
+                        })
+                        .or_else(|| {
+                            previous_if
+                                .clone()
+                                .filter(|_| token.text == ";" && words.is_empty())
+                        });
+                }
                 // CMD規則の字句解析だけが`;`・`(`の境界に";"・"("を載せる。直前の文の末尾が`;`かを伝える。
                 self.cmd_semicolon = token.text == ";";
-                if self.statement_with(&words, depth, strict, &mut control, after_paren)? {
+                if self.for_set_rejects(&mut for_set, &words) {
                     return Ok(true);
                 }
-                after_paren = token.text == "(";
+                if self.statement(&words, depth, strict, &mut control)? {
+                    return Ok(true);
+                }
+                if self.if_prefixed_statement(previous_if, &words, depth, strict, &mut control)? {
+                    return Ok(true);
+                }
+                // CMD-R3: `;`はcmd.exeでは文の区切りではない（`set PATH=x;%PATH%`は1つの文）。`;`以外の境界で戻す。
+                if token.text != ";" {
+                    self.cmd_set_pending = false;
+                }
                 words.clear();
             } else {
                 words.push(token);
@@ -193,39 +295,62 @@ impl Inspector {
         // cmd.exeは`cmd /c cmd;/c del x`の本文を`;`以降まで含めて渡すため、本文末尾の`cmd`も
         // `;`に続く引数を受ける。最上位（previous_semicolon=false）では終端なしになる。
         self.cmd_semicolon = previous_semicolon;
-        self.statement_with(&words, depth, strict, &mut control, after_paren)
+        if self.mode == Some(Mode::Cmd) && self.call_pending_rejects(call_pending, &words) {
+            return Ok(true);
+        }
+        if self.for_set_rejects(&mut for_set, &words) {
+            return Ok(true);
+        }
+        let found = self.statement(&words, depth, strict, &mut control)?;
+        let found = found
+            || self.if_prefixed_statement(if_pending, &words, depth, strict, &mut control)?;
+        self.cmd_set_pending = false;
+        Ok(found)
     }
-    /// 文を検査する。CMD規則で`(`の直後から始まる文（`for /f … in ('del x')`・usebackqの`` (`del x`) ``の
-    /// コマンド集合）は、先頭語の語頭・語末の`'`・`` ` ``を外して実行名を判定する。CMD規則の字句解析は
-    /// `'`・`` ` ``を引用符として読まないため、外さないと`'del`が実行名になり削除名が隠れる。
-    /// 外して空になった語（`(' del x')`の`'`）は取り除き、次の語を実行名として読む。
-    fn statement_with(
+    /// CMD-R9: 直前の`;`の前の文が`if`で終わっていた（`pending`は`if`の語）とき、この文`words`に`if`を前置きした
+    /// 語列を追加で検査する。`pending`が無いか文が空なら何もしない。
+    fn if_prefixed_statement(
         &mut self,
+        pending: Option<Token>,
         words: &[Token],
         depth: usize,
         strict: bool,
         control: &mut bool,
-        after_paren: bool,
     ) -> Result<bool> {
-        if after_paren
-            && self.mode == Some(Mode::Cmd)
-            && let Some(first) = words.first()
-        {
-            let trimmed = first
-                .text
-                .trim_start_matches(['\'', '`'])
-                .trim_end_matches(['\'', '`']);
-            if trimmed.len() != first.text.len() {
-                let mut copy = words.to_vec();
-                if trimmed.is_empty() {
-                    copy.remove(0);
-                } else {
-                    copy[0].text = trimmed.to_owned();
-                }
-                return self.statement(&copy, depth, strict, control);
-            }
+        let Some(keyword) = pending.filter(|_| !words.is_empty()) else {
+            return Ok(false);
+        };
+        let mut prefixed = Vec::with_capacity(words.len() + 1);
+        prefixed.push(keyword);
+        prefixed.extend_from_slice(words);
+        self.statement(&prefixed, depth, strict, control)
+    }
+    /// CMD-R9: 直前の`;`の前の文が`call`で終わっていたとき（`pending`）、この文の最初の実行語に`^`があれば拒否する。
+    fn call_pending_rejects(&mut self, pending: bool, words: &[Token]) -> bool {
+        let first = words.iter().find(|t| !cmd_blank_word(t));
+        if !pending || !first.is_some_and(|t| t.escaped || t.text.contains('^')) {
+            return false;
         }
-        self.statement(words, depth, strict, control)
+        let shown = first.map_or("call", |t| t.text.as_str()).to_owned();
+        self.detected_cmd(
+            "CMD-R9",
+            "CMD call with a caret in the command name cannot be inspected",
+            &shown,
+        )
+    }
+    /// CMD-R9: CMDの読みで、`for … /f … in`より後ろ（`do`の前）に`'`・`` ` ``があれば、`for /f`のコマンド集合
+    /// （`'…'`・usebackqの`` `…` ``）として拒否する。cmd.exeは集合の文字列を子のcmd.exeへ渡すため、本文を読まずに
+    /// 文字の有無だけで判定する（判定は`ForSet::rejects`）。
+    fn for_set_rejects(&mut self, for_set: &mut ForSet, words: &[Token]) -> bool {
+        if self.mode != Some(Mode::Cmd) || !for_set.rejects(words) {
+            return false;
+        }
+        let shown = words.first().map_or("for", |t| t.text.as_str()).to_owned();
+        self.detected_cmd(
+            "CMD-R9",
+            "CMD for /f command set cannot be inspected",
+            &shown,
+        )
     }
     fn statement(
         &mut self,
@@ -271,4 +396,8 @@ impl Inspector {
         }
         self.command(words, depth, strict)
     }
+}
+/// CMD規則で、先頭の`@ , ; =`を除くと空になる語（区切りだけの語）か。
+fn cmd_blank_word(token: &Token) -> bool {
+    token.text.trim_start_matches(CMD_NAME_PREFIX).is_empty()
 }

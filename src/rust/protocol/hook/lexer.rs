@@ -43,6 +43,51 @@ fn close_quoted_span(t: &mut Token) {
         span.1 = t.text.len();
     }
 }
+/// 行頭（`start`）から位置`end`の手前までの生の文字に、ヒアドキュメントの判定に使う並びがあるか。
+///
+/// 1行に引用外のヒアドキュメント演算子が多数並ぶ入力で、演算子ごとに行頭から走査・複製し直すと二乗になるため、
+/// 行を進めながら増分で記録する。行頭が変われば記録をやり直す。判定は`s[start..end]`全体を調べた結果と同じ。
+#[derive(Clone, Copy, Default)]
+struct LineSeen {
+    start: usize,
+    /// 走査済みの終わり（この位置の手前までの文字と、その範囲に収まる2文字の並びを記録済み）。
+    end: usize,
+    double_paren: bool,
+    dollar_bracket: bool,
+    double_bracket: bool,
+    backtick: bool,
+    dollar_paren: bool,
+}
+impl LineSeen {
+    fn advance(&mut self, s: &[char], start: usize, end: usize) -> &Self {
+        if self.start != start || end < self.end || self.end < start {
+            *self = Self {
+                start,
+                end: start,
+                ..Self::default()
+            };
+        }
+        while self.end < end {
+            let c = s[self.end];
+            if self.end > start {
+                match (s[self.end - 1], c) {
+                    ('(', '(') => self.double_paren = true,
+                    ('$', '[') => self.dollar_bracket = true,
+                    ('[', '[') => self.double_bracket = true,
+                    ('$', '(') => self.dollar_paren = true,
+                    _ => {}
+                }
+            }
+            self.backtick |= c == '`';
+            self.end += 1;
+        }
+        self
+    }
+    /// 算術（`((`・`$((`・`$[`）を見たか。
+    fn arithmetic(&self) -> bool {
+        self.double_paren || self.dollar_bracket
+    }
+}
 /// 新しい読みの既定の字句解析（単体テストで語の分け方を確認するのに使う）。
 #[cfg(test)]
 pub(super) fn tokens(script: &str, mode: Mode, strict: bool) -> Result<Vec<Token>> {
@@ -104,6 +149,8 @@ pub(super) fn tokens_with(
     let mut heredoc_body_until = 0usize;
     // ヒアドキュメント本文の終端行の索引（最初のヒアドキュメントで1回だけ作る）。
     let mut heredoc_lines: Option<HeredocLines> = None;
+    // 行頭からヒアドキュメント演算子の手前までに見た構文（LineSeen参照）。演算子ごとに行頭から走査し直さない。
+    let mut line_seen = LineSeen::default();
     while i < s.len() {
         // 本文・終端行の区切りでは、引用状態を持ち越さずに語と文を閉じる。
         while let Some(&(cut, _)) = body_cuts.last()
@@ -119,6 +166,16 @@ pub(super) fn tokens_with(
             line_start = i;
         }
         let in_body = !body_cuts.is_empty();
+        // CMD-R0: cmd.exeは入力のCRをすべて取り除いてから読むので、CMD規則ではCRを引用の内外を問わず読み飛ばす
+        // （`de<CR>l x`は`del x`）。語の位置`pos`は元の文字列の位置のままにする。
+        if mode == Mode::Cmd && s[i] == '\r' {
+            i += 1;
+            continue;
+        }
+        // 語がまだ空なら、この位置が語の開始位置になる（最初の文字を取り込むと固定される）。
+        if t.text.is_empty() && !t.quoted {
+            t.pos = i;
+        }
         let mut c = s[i];
         // 引用しない終端語の本文を`literal_heredoc_body`で読む区間か。`$(…)`と逆引用の中では引用が有効なので、
         // `$(`を見つけたら対応する`)`まで（閉じなければ次の区切りまで）は通常の引用規則に戻す。
@@ -149,9 +206,7 @@ pub(super) fn tokens_with(
             && (i == 0 || s[i - 1] != '<')
             && !(posix_new
                 && ((backtick_open && backtick_opened_at >= line_start)
-                    || s[line_start..i]
-                        .windows(2)
-                        .any(|w| w == ['(', '('] || w == ['$', '['])))
+                    || line_seen.advance(&s, line_start, i).arithmetic()))
         {
             let HeredocHeader {
                 end: j,
@@ -170,7 +225,7 @@ pub(super) fn tokens_with(
                     &s[i..j.min(s.len())].iter().collect::<String>(),
                 );
             }
-            let before: String = s[line_start..i].iter().collect();
+            let before = *line_seen.advance(&s, line_start, i);
             heredocs.push(Heredoc {
                 delimiter: determined.then_some(delimiter),
                 strip_tabs,
@@ -184,10 +239,10 @@ pub(super) fn tokens_with(
                     legacy_group_depth == 0
                 } else {
                     group_depth == 0 && !backtick_open
-                } && !before.contains("((")
-                    && !before.contains("[[")
-                    && !before.contains('`')
-                    && !before.contains("$("),
+                } && !before.double_paren
+                    && !before.double_bracket
+                    && !before.backtick
+                    && !before.dollar_paren,
             });
         }
         if strict && mode == Mode::PowerShell {
@@ -195,7 +250,9 @@ pub(super) fn tokens_with(
                 bail!("EncodedCommand contains unsupported smart quotation marks.");
             }
             if quote == '\0' && c == '<' && s.get(i + 1) == Some(&'#') {
-                bail!("EncodedCommand block comments cannot be inspected. Use # line comments instead.");
+                bail!(
+                    "EncodedCommand block comments cannot be inspected. Use # line comments instead."
+                );
             }
             if quote == '\0' && c == '@' && s.get(i + 1) == Some(&'{') {
                 bail!(
@@ -203,7 +260,9 @@ pub(super) fn tokens_with(
                 );
             }
             if quote == '\0' && c == '$' && s.get(i + 1) == Some(&'{') {
-                bail!("EncodedCommand braced variables cannot be inspected. Write $name or $env:NAME without braces.");
+                bail!(
+                    "EncodedCommand braced variables cannot be inspected. Write $name or $env:NAME without braces."
+                );
             }
             if quote != '\''
                 && c == '`'
@@ -242,7 +301,9 @@ pub(super) fn tokens_with(
                     continue;
                 }
                 if next < s.len() && matches!(s[next], '(' | '$' | '@' | '{' | '\'' | '"' | '`') {
-                    bail!("EncodedCommand dynamic invocation cannot be inspected. Call the command by its literal name, or a literal path such as & 'C:\\path\\tool.exe'.");
+                    bail!(
+                        "EncodedCommand dynamic invocation cannot be inspected. Call the command by its literal name, or a literal path such as & 'C:\\path\\tool.exe'."
+                    );
                 }
             }
             if quote == '\0'
@@ -251,7 +312,9 @@ pub(super) fn tokens_with(
                 && s.get(i + 1).is_some_and(|c| c.is_whitespace() || *c == '(')
                 && !powershell_dot_argument(&s, i, &out)
             {
-                bail!("EncodedCommand dot-sourcing cannot be inspected. Run the script with a literal path such as & 'C:\\path\\script.ps1' instead.");
+                bail!(
+                    "EncodedCommand dot-sourcing cannot be inspected. Run the script with a literal path such as & 'C:\\path\\script.ps1' instead."
+                );
             }
         }
         let literal_quote = matches!(quote, '\'' | ANSI_C_QUOTE);
@@ -348,6 +411,17 @@ pub(super) fn tokens_with(
         {
             let escape_start = i;
             i += 1;
+            // CMD-R0: `^`とその次の文字の間のCRも取り除かれる（`^<CR><LF>`は`^<LF>`の行継続）。
+            if mode == Mode::Cmd {
+                while s.get(i) == Some(&'\r') && i + 1 < s.len() {
+                    i += 1;
+                }
+            }
+            // CMD-R1: `^`の直後が空白・タブなら語を切る。退避された空白は区切りのままで、
+            // `del^ x`は`del`と`x`の2語になる（cmd.exeの実測）。それ以外の`^X`は従来どおりXを文字として残す。
+            if mode == Mode::Cmd && matches!(s[i], ' ' | '\t' | '\u{180E}') {
+                continue;
+            }
             c = s[i];
             if matches!(c, '\r' | '\n') {
                 if c == '\r' && s.get(i + 1) == Some(&'\n') {
@@ -635,7 +709,9 @@ pub(super) fn tokens_with(
         let in_brace = i < brace_until && matches!(c, '{' | '}');
         let is_boundary =
             !in_brace && matches!(c, ';' | '|' | '&' | '\r' | '\n' | '(' | ')' | '{' | '}');
-        if c.is_whitespace() || is_boundary {
+        // CMD-R1: cmd.exeはU+180E（モンゴル語母音分離符）も語の区切りとして読む（`del<U+180E>x`は`del x`）。
+        // Rustの`is_whitespace`は空白と見なさないため、CMD規則だけ明示する。
+        if c.is_whitespace() || (mode == Mode::Cmd && c == '\u{180E}') || is_boundary {
             flush(&mut t, &mut out);
             previous_equal = false;
             // 行末で、記録したヒアドキュメントの本文の範囲を確定し、dataとして読み飛ばすか、文として別に検査する。

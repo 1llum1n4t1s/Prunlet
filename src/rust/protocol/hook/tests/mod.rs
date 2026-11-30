@@ -1,6 +1,7 @@
 use super::*;
 
 mod cmd;
+mod cmd_names;
 mod inspection;
 mod posix;
 mod posix_json;

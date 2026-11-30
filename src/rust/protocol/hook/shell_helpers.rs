@@ -177,6 +177,108 @@ fn admin_cmd_arguments(arguments: &str, cli: &str, config: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'\\' | b' ' | b'=' | b'-'))
 }
+/// CMD-R11: PowerShellの`Start-Process`・`start`・`saps`の引数（`args`）が起動するファイルが、`cmd`・`cmd.exe`・
+/// `.bat`・`.cmd`か。`-FilePath`（省略形・`-FilePath:値`を含む）の値、なければ最初の位置引数を起動先とする。
+/// 値を取る名前付き引数（`-ArgumentList`など）の値は起動先にしない。
+pub(super) fn start_process_launches_cmd(args: &[Token]) -> bool {
+    // 起動先の名前は`FilePath`と、その別名`Path`・`PSPath`（どれも前方一致の省略形を許す）。
+    const FILE: [&str; 3] = ["filepath", "path", "pspath"];
+    const VALUE: [&str; 11] = [
+        "argumentlist",
+        "credential",
+        "filepath",
+        "path",
+        "pspath",
+        "redirectstandarderror",
+        "redirectstandardinput",
+        "redirectstandardoutput",
+        "verb",
+        "windowstyle",
+        "workingdirectory",
+    ];
+    const SWITCH: [&str; 5] = [
+        "loaduserprofile",
+        "nonewwindow",
+        "passthru",
+        "usenewenvironment",
+        "wait",
+    ];
+    // 起動先の候補（引用を外した綴り, 動的か）。動的（`$ ( ` @ {`・退避を含む）、または値が見つからない起動先は、
+    // 静的に確かめられないため起動先をcmdとみなす。値の引用（`'`・`"`）は外して比べる。
+    let mut named: Vec<(String, bool)> = Vec::new();
+    // 位置引数はすべて集める（未知のパラメーター`-ea 0`の値が先頭に来ても、cmdの語を見逃さない）。
+    let mut positional: Vec<(String, bool)> = Vec::new();
+    let bare = |t: &Token| t.text.replace(['\'', '"'], "");
+    let dynamic = |t: &Token, text: &str| {
+        t.dynamic || t.escaped || text.contains(['$', '(', '`', '@', '{'])
+    };
+    let mut k = 0;
+    while k < args.len() {
+        let word = &args[k];
+        k += 1;
+        let text = bare(word);
+        // 引用符付きの語（`-FilePath:'cmd'`）も、先頭が`-`なら名前付き引数として読む。
+        if !text.starts_with('-') || text.len() == 1 {
+            // 粗い規則: 位置引数のどれかが動的なら、名前付きの起動先があっても拒否する（`(Get-Command cmd)`が空白で割れた語も含む）。
+            if dynamic(word, &text) {
+                return true;
+            }
+            positional.push((text, false));
+            continue;
+        }
+        let (name, attached) = match text[1..].split_once(':') {
+            Some((name, value)) => (name.to_ascii_lowercase(), Some(value.to_owned())),
+            None => (text[1..].to_ascii_lowercase(), None),
+        };
+        let takes_value = !name.is_empty()
+            && VALUE.iter().any(|p| p.starts_with(name.as_str()))
+            && !SWITCH.iter().any(|p| p.starts_with(name.as_str()));
+        let value = match attached {
+            Some(value) => {
+                let dynamic = value.is_empty() || dynamic(word, &value);
+                Some((value, dynamic))
+            }
+            None if takes_value => {
+                k += 1;
+                args.get(k - 1).map(|v| {
+                    let text = bare(v);
+                    let dynamic = dynamic(v, &text);
+                    (text, dynamic)
+                })
+            }
+            None => None,
+        };
+        // 粗い規則: `-ArgumentList`の値以外に動的な語（`$ ( ` @ {`）があれば、名前付きでも拒否する。
+        let argument_list = !name.is_empty() && "argumentlist".starts_with(name.as_str());
+        if !argument_list && value.as_ref().is_some_and(|(_, dynamic)| *dynamic) {
+            return true;
+        }
+        if !name.is_empty() && FILE.iter().any(|p| p.starts_with(name.as_str())) {
+            // 値が無い（`-FilePath (Get-Command cmd)`の`(`は文の境界で語にならない）起動先は動的として扱う。
+            named.push(value.unwrap_or_else(|| (String::new(), true)));
+        }
+    }
+    let launches = |(file, dynamic): &(String, bool)| {
+        if *dynamic {
+            return true;
+        }
+        // Windowsは末尾の`.`・空白を落として解決する（`cmd.exe.`・`'cmd.exe '`）。`cmd.exe\.`のように区切りが
+        // 残る形もあるため、末尾の`. `・`\`・`/`を、変わらなくなるまで（混在も含めて）落としてから名前を取る。
+        let leaf = file
+            .trim_end_matches(['.', ' ', '\\', '/'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(file)
+            .to_ascii_lowercase();
+        matches!(leaf.as_str(), "cmd" | "cmd.exe") || leaf.ends_with(".bat") || leaf.ends_with(".cmd")
+    };
+    // 起動先が見つからない（`Start-Process (Get-Command cmd)`の`(`は文の境界で語にならない）形も拒否する。
+    match (named.is_empty(), positional.is_empty()) {
+        (true, true) => true,
+        (true, false) => positional.iter().any(launches),
+        (false, _) => named.iter().any(launches),
+    }
+}
 /// pwshの引数が`[-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy <値>]... -File <静的な.ps1> [script引数...]`か。
 /// 名前は完全一致だけを受理し、省略形・`-Command`・`-EncodedCommand`・`-File -`（標準入力）は含めない。
 pub(super) fn static_powershell_file(args: &[Token]) -> bool {

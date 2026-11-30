@@ -90,14 +90,24 @@ pub(super) fn heredoc_skippable(
     if boundary_after || heredocs.is_empty() {
         return Ok(false);
     }
+    if heredocs
+        .iter()
+        .any(|heredoc| !heredoc.quoted || !heredoc.simple || !heredoc.context_ok)
+    {
+        return Ok(false);
+    }
+    // 受け取る文のdata sink判定は文ごとに1回だけ行う。同じ文のヒアドキュメントが多数並ぶ入力
+    // （`cat >out <<'E' <<'E' …`）で、ヒアドキュメントごとに文全体を走査し直すと二乗になるため。
+    let mut checked: Option<usize> = None;
     for heredoc in heredocs {
-        if !heredoc.quoted
-            || !heredoc.simple
-            || !heredoc.context_ok
-            || !heredoc_consumer_is_data_sink(&out[heredoc.statement_start.min(out.len())..])?
-        {
+        let start = heredoc.statement_start.min(out.len());
+        if checked == Some(start) {
+            continue;
+        }
+        if !heredoc_consumer_is_data_sink(&out[start..])? {
             return Ok(false);
         }
+        checked = Some(start);
     }
     Ok(true)
 }

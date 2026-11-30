@@ -23,6 +23,7 @@
 - 削除要求の件数上限を変更する前に[delete-input-limits.md](docs/agents/delete-input-limits.md)を読む。
 - Windowsの固定handleによる削除・失敗診断を変更する前に[windows-fixed-deletion.md](docs/agents/windows-fixed-deletion.md)を読む。
 - フックの字句解析を変更する前に[hook-posix-lexing.md](docs/agents/hook-posix-lexing.md)、リダイレクト・ヒアドキュメントの解析を変更する前に[hook-redirect-heredoc.md](docs/agents/hook-redirect-heredoc.md)を読む。
+- フックのCMD規則（cmd.exeが読み直す文字列・`start`・`for /f`の検査）を変更する前に[hook-cmd-rules.md](docs/agents/hook-cmd-rules.md)を読む。規則IDはその表・実装コメント・テストで揃える。
 - レジストリのリンク・Classes aliasの判定を変更する前に[registry-link-alias-guard.md](docs/agents/registry-link-alias-guard.md)、記録の公開・整理を変更する前に[registry-snapshot-publication.md](docs/agents/registry-snapshot-publication.md)を読む。
 - 起動時更新のstage・cacheを変更する前に[startup-update-cache.md](docs/agents/startup-update-cache.md)、更新タスクと導入mutexを変更する前に[update-task-install-mutex.md](docs/agents/update-task-install-mutex.md)を読む。
 - 削除機能の検証スクリプトは[windows-core-verification-scripts.md](docs/agents/windows-core-verification-scripts.md)、導入・更新・配信の検証は[windows-install-update-verification.md](docs/agents/windows-install-update-verification.md)に従う。

@@ -128,7 +128,7 @@ $cases += @(
     @{ name='cmd-wrapper-space-semicolon-switch'; command='cmd ;/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
     @{ name='cmd-wrapper-known-switch-semicolon'; command='cmd /d;/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
     @{ name='cmd-wrapper-tab-semicolon-switch'; command=('cmd' + [char]9 + ';/c del "<FILE>"'); shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
-    @{ name='cmd-wrapper-nested-semicolon-switch'; command='cmd /c cmd;/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
+    @{ name='cmd-wrapper-nested-semicolon-switch'; command='cmd /c cmd;/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
     @{ name='cmd-wrapper-comma-glued-switch'; command='cmd,/c del "<FILE>"'; shell='cmd.exe'; pass=$false },
     @{ name='cmd-wrapper-equals-glued-switch'; command='cmd=/c del "<FILE>"'; shell='cmd.exe'; pass=$false },
     @{ name='cmd-wrapper-slash-glued-switch'; command='cmd/c del "<FILE>"'; shell='cmd.exe'; pass=$false },
@@ -142,7 +142,7 @@ $cases += @(
     @{ name='cmd-wrapper-space-equals-switch'; command='cmd =/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
     @{ name='cmd-wrapper-known-switch-equals-switch'; command='cmd /d/q=/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
     @{ name='cmd-wrapper-extension-switch-comma'; command='cmd /e:on,/c del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='unsupported CMD wrapper switch' },
-    @{ name='cmd-wrapper-switch-semicolon-body'; command='cmd /c;del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
+    @{ name='cmd-wrapper-switch-semicolon-body'; command='cmd /c;del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
     @{ name='cmd-wrapper-tab-separated-switch'; command=('cmd' + [char]9 + '/c del "<FILE>"'); shell='cmd.exe'; pass=$false },
     # 単純名の削除命令に直結した`/ , =`もcmd.exeは実行名の終端として読み、残りを引数にする。
     @{ name='cmd-delete-glued-rd-switches'; command='rd/s/q "<FILE>"'; shell='cmd.exe'; pass=$false; reason='detected token "rd"' },
@@ -167,7 +167,7 @@ $cases += @(
     @{ name='cmd-wrapper-help'; command='cmd /?'; shell='cmd.exe'; pass=$true },
     # 実行名と本文switch以外の`/ , ; =`は通常の文字なので誤拒否しない。
     @{ name='cmd-wrapper-keep-slash-argument'; command='cmd /k echo hi/there'; shell='cmd.exe'; pass=$true },
-    @{ name='cmd-wrapper-body-semicolon-data'; command='cmd /c echo a;b'; shell='cmd.exe'; pass=$true },
+    @{ name='cmd-wrapper-body-semicolon-data'; command='cmd /c echo a;b'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
     @{ name='cmd-semicolon-before-wrapper-data'; command='echo ok;cmd /c echo hi'; shell='cmd.exe'; pass=$true },
     @{ name='cmd-set-assignment'; command='set X=1'; shell='cmd.exe'; pass=$true },
     @{ name='cmd-if-equal-echo'; command='if a==b echo x'; shell='cmd.exe'; pass=$true },
@@ -240,11 +240,11 @@ $cases += @(
     @{ name='cmd-at-redirect-delete'; command='@>nul del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
     @{ name='cmd-at-space-delete'; command='@ del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
     @{ name='cmd-call-call-delete'; command='call call del "<FILE>"'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
-    @{ name='cmd-for-f-command-set-delete'; command='for /f %i in (''del "<FILE>"'') do rem'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
+    @{ name='cmd-for-f-command-set-delete'; command='for /f %i in (''del "<FILE>"'') do rem'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
     @{ name='cmd-wrapper-outer-quotes-delete'; command='cmd /d /c "del <FILE>" x'; shell='cmd.exe'; pass=$false; reason='detected token "del"' },
     @{ name='cmd-wrapper-outer-quotes-delete-bash'; command='cmd //d //c "del <FILE>" x'; pass=$false; reason='detected token "del"' },
     @{ name='cmd-at-echo-off'; command='@echo off'; shell='cmd.exe'; pass=$true },
-    @{ name='cmd-for-f-command-set-data'; command='for /f %i in (''dir /b'') do echo %i'; shell='cmd.exe'; pass=$true; bashPass=$false },
+    @{ name='cmd-for-f-command-set-data'; command='for /f %i in (''dir /b'') do echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
     @{ name='cmd-wrapper-quoted-program-path'; command='cmd /d /c "C:\Program Files\Tool\tool.exe" --flag value'; shell='cmd.exe'; pass=$true }
 )
 
@@ -646,6 +646,236 @@ $cases += @(
     @{ name='posix-quoted-substitution-comment'; command=('x="$(' + "`n# don't do this`necho hi`n" + ')"'); pass=$true },
     @{ name='posix-heredoc-body-json-line'; command=("curl -s -X POST http://localhost/api -d @- <<'EOF'`n" + '{"name":"x","id":1}' + "`nEOF"); pass=$true },
     @{ name='posix-unquoted-heredoc-body-json-line'; command=("kubectl apply -f - <<EOF`n" + '{"a":"b","c":1}' + "`nEOF"); pass=$true }
+)
+
+# cmd.exeが読み直す文字列のCMD規則（docs/agents/hook-cmd-rules.mdのCMD-R0〜R3・R6〜R11。許可制で、単純な形と正規CLI以外の入れ子の読み直しは拒否する）。shell未指定（Bash・exec_command）で、
+# 隠した削除は拒否し、無害な入力と正規のPrunlet CLI呼出しは通す。実コマンドは実行せず、hookへのJSONとして送るだけである。
+$cr = [string][char]13
+$cmdRuleDeny = @(
+    'cmd /c echo a^&b',
+    'cmd /c "start "t" del x"',
+    'cmd /c "start /b "t" cmd /c del x"',
+    'cmd /c "start "t" /b del x"',
+    'cmd /d /s /c "start "t" del x"',
+    'cmd /k "start "t" del x"',
+    'cmd /c "start "t" del x" y',
+    'if 1==1 cmd /c "start "t" del x"',
+    'cmd /c "echo a & start "t" del x"',
+    'cmd /c "if 1==1 start "t" del x"',
+    'del^ C:/x/y',
+    'rd^ /s^ /q x',
+    'cmd //d //c "del^ C:/x/y"',
+    'cmd /c echo ^"x" & del y',
+    '%COMSPEC% /c del x',
+    'set "X=a&del y" & cmd /c echo %X%',
+    'set X=a^&echo P& start /b /wait echo %X%',
+    'for /f %i in (''echo A^&del y'') do echo %i',
+    ('de' + $cr + 'l x'),
+    ('sta' + $cr + 'rt del x'),
+    'del. x',
+    'del\ x',
+    'del: x',
+    'del+ x',
+    'rd[ x',
+    'start '''' del C:/x/y',
+    'start '''' cmd /c del x',
+    'start //b '''' del x',
+    'for %i in (a^&del y) do cmd /c echo %i',
+    'for %i in (del) do %i x',
+    'cmd //c ''echo ^"x" & del y''',
+    'cmd //c ''echo "a" & del y'''
+)
+$cmdRuleIndex = 0
+foreach ($command in $cmdRuleDeny) {
+    $cmdRuleIndex++
+    $cases += @{ name=('cmdrule-deny-{0:D2}' -f $cmdRuleIndex); command=$command; pass=$false }
+}
+$cmdRuleAllow = @(
+    'git show HEAD^',
+    'git log HEAD^..main',
+    'grep ''^foo'' a.txt',
+    'sed ''s/^x//'' a.txt',
+    'echo 100%',
+    'date +%Y',
+    'printf ''%s'' a',
+    'ls ./a.txt',
+    'cd C:/x',
+    'x=abc; echo ${x^^}',
+    'echo $((a^b))',
+    'fg %1',
+    'f=a.txt; echo ${f%.txt}',
+    'for f in *; do date +%Y; done',
+    'echo a^&b',
+    'cmd /c "echo a b"',
+    'cmd /c echo hi',
+    'set X=1',
+    'set PATH=C:\x;%PATH%',
+    'set -e',
+    'call C:/x/y.cmd',
+    'start /b notepad.exe',
+    'start "" "C:\Program Files\a.exe"',
+    'cmd //c ''echo hi''',
+    'start '''' notepad.exe'
+)
+$cmdRuleIndex = 0
+foreach ($command in $cmdRuleAllow) {
+    $cmdRuleIndex++
+    $cases += @{ name=('cmdrule-allow-{0:D2}' -f $cmdRuleIndex); command=$command; pass=$true }
+}
+# PowerShell・CMDを明示した無害な入力（`%`・`^`はPowerShellの構文）。
+$cases += @(
+    @{ name='cmdrule-allow-pwsh-percent-alias'; command='ls | % Name'; shell='pwsh'; pass=$true },
+    @{ name='cmdrule-allow-pwsh-percent-block'; command='ls | %{ $_.Name }'; shell='pwsh'; pass=$true },
+    @{ name='cmdrule-allow-pwsh-switch-regex'; command='switch -Regex (''abc'') { ''^a'' { ''x'' } }'; shell='pwsh'; pass=$true },
+    @{ name='cmdrule-allow-pwsh-cmd-quoted-argument'; command='cmd /c ''dir "C:\a b"'''; shell='pwsh'; pass=$false; reason='CMD-R8b' },
+    @{ name='cmdrule-allow-cmd-for-f'; command='for /f "tokens=*" %i in (''dir /b'') do echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='cmdrule-allow-cmd-for-in'; command='for %i in (a b) do echo %i'; shell='cmd.exe'; pass=$true; bashPass=$false }
+)
+# 許可制（docs/agents/hook-cmd-rules.md）の追加ケース。入れ子のcmd.exeに文字列を読み直させる入口は、単純な形と正規CLI以外を拒否する。
+# 拒否側は第7回審査の指摘1〜8と設計1節の新しい漏れ、通過側は必須の無害入力（同じ行のsetと参照、`if,`の通常の文、`cmd /c echo a@b`など）。
+$mongolianVowelSeparator = [string][char]0x180E
+$cases += @(
+    # 審査指摘1: 本文の先頭（`(`・`;`）を足した形。
+    @{ name='allowlist-nested-paren-body'; command='cmd /c (echo a ^& del x)'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-nested-switch-semicolon-body'; command='cmd /c;echo a ^& del x'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-nested-start-in-paren'; command='cmd /k (echo a ^& start "t" del x)'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    # 審査指摘2: for /f の集合に`;`を足す形、集合の中の引用。
+    @{ name='allowlist-for-f-semicolon-set'; command='for /f %i in (;''echo A^&del y'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-quoted-set'; command='for /f %i in (''"echo A&del y"'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-quoted-start-set'; command='for /f %i in (;''"start "t" del y"'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-semicolon-switch'; command='for;/f %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-comma-switch'; command='for,/f %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    # 審査指摘3: `%名前:…=…%`が作る実行名。
+    @{ name='allowlist-dynamic-name-replace'; command='%COMSPEC:x\=y% /c del x'; shell='cmd.exe'; pass=$false; reason='dynamic command name' },
+    @{ name='allowlist-dynamic-name-caret-call'; command='call %^COMSPEC% /c del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    # 審査指摘4: 引用符を作る置換・CMDCMDLINE。
+    @{ name='allowlist-quote-replace'; command='echo %OS:"=%&del y&rem '; shell='cmd.exe'; pass=$false; reason='CMD-R7a' },
+    @{ name='allowlist-cmdcmdline-slice'; command='echo %CMDCMDLINE:~-7,6% "&del y"'; shell='cmd.exe'; pass=$false; reason='CMD-R7b' },
+    # 審査指摘5: Git Bashで`/usr`などへ変換されるswitch。
+    @{ name='allowlist-msys-path-switch'; command='cmd //c /usr "a b&del y&rem"'; pass=$false; reason='CMD-R8a' },
+    # 審査指摘6: U+180E（cmd.exeは空白として読む）。
+    @{ name='allowlist-vowel-separator'; command=('del' + $mongolianVowelSeparator + 'x'); shell='cmd.exe'; pass=$false; reason='deletion command' },
+    @{ name='allowlist-vowel-separator-nested'; command=('cmd /c del' + $mongolianVowelSeparator + 'x'); shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    # 審査指摘7: 環境変数に隠した`&`を`%^名前%`で読み直させる形。
+    @{ name='allowlist-prompt-caret-expansion'; command='prompt a^&del y& cmd /c echo %^PROMPT%'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-set-quoted-caret-expansion'; command='set "X=a&del y" & cmd /c echo %^X%'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    # 審査指摘8・設計1節: `if`の区切り、標準入力から読む`cmd`、forfiles、.bat、Start-Process。
+    @{ name='allowlist-if-comma-delete'; command='if,1==1 del x'; shell='cmd.exe'; pass=$false; reason='deletion command' },
+    @{ name='allowlist-if-semicolon-delete'; command='if;1==1 del x'; shell='cmd.exe'; pass=$false; reason='deletion command' },
+    @{ name='allowlist-pipe-to-cmd-switch'; command='echo ver | cmd /d'; shell='cmd.exe'; pass=$false; reason='CMD-R10' },
+    @{ name='allowlist-cmd-stdin-redirect'; command='cmd < x.txt'; shell='cmd.exe'; pass=$false; reason='CMD-R10' },
+    @{ name='allowlist-start-cmd'; command='start cmd'; shell='cmd.exe'; pass=$false; reason='CMD-R10' },
+    @{ name='allowlist-forfiles-command'; command='forfiles /c "cmd /c del @file"'; shell='cmd.exe'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-bat-quoted-ampersand'; command='./x.bat "a&del y"'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-pipe-printf-to-cmd'; command='printf ''del x\n'' | cmd'; pass=$false; reason='CMD-R10' },
+    @{ name='allowlist-start-process-cmd'; command='Start-Process cmd -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-pwsh-single-quoted-body'; command='cmd /c ''echo a&del y'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-pwsh-bat-argument'; command='x.bat ''a&del y'''; shell='pwsh'; pass=$false },
+    # 設計4節の誤拒否の代表例（許可制のために拒否になる）。
+    @{ name='allowlist-false-reject-and-chain'; command='cmd /c "cd /d C:\x && dir"'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-false-reject-pipe'; command='cmd /c "dir | findstr a"'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-false-reject-percent'; command='cmd /c "echo %PATH%"'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-false-reject-posix-dollar'; command='cmd /c echo $HOME'; pass=$false; reason='CMD-R8b' },
+    @{ name='allowlist-false-reject-start-url'; command='start "" "https://x/?a=1&b=2"'; pass=$false; reason='CMD-R6' },
+    @{ name='allowlist-false-reject-for-f-git'; command='for /f "tokens=*" %i in (''git rev-parse HEAD'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-false-reject-cmd-stdin'; command='cmd < s.txt'; shell='cmd.exe'; pass=$false; reason='CMD-R10' },
+    @{ name='allowlist-false-reject-bat-percent'; command='./b.bat "50%"'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-false-reject-forfiles'; command='forfiles /m *.log /c "cmd /c echo @file"'; shell='cmd.exe'; pass=$false; reason='CMD-R11' },
+    # 必須の無害入力（許可制でも通す）。
+    @{ name='allowlist-pass-nested-simple'; command='cmd /c echo hi'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-nested-at-sign'; command='cmd /c echo a@b'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-nested-at-sign-pwsh'; command='cmd /c echo a@b'; shell='pwsh'; pass=$true },
+    @{ name='allowlist-pass-set-then-delayed'; command='set X=a & echo !X!'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-set-then-percent'; command='set X=1 & echo %X%'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-set-path-append'; command='set PATH=C:\x;%PATH%'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-if-comma-echo'; command='if,1==1 echo ok'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-for-f-file'; command='for /f %i in (a.txt) do echo %i'; shell='cmd.exe'; pass=$true; bashPass=$false },
+    @{ name='allowlist-pass-percent-slice'; command='echo %X:~0,1%'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-percent-replace'; command='echo %X:a=b%'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-pass-start-b'; command='start /b notepad.exe'; shell='cmd.exe'; pass=$true },
+    # 第8回審査の指摘1: 正規CLIの後ろに`"`を含む値を置き、MSYS・pwshの組み立てがフックの読みとずれる形（複数の値は照合しない）。
+    @{ name='allowlist-r8c-bash-quote-ampersand'; command=('cmd //c ''' + $ExecutablePath + ''' --config ''' + $ConfigPath + ''' ''x"&del,y&rem"'''); pass=$false },
+    @{ name='allowlist-r8c-pwsh-quote-space'; command=('cmd /c ''' + $ExecutablePath + ''' --config ''' + $ConfigPath + ''' ''x"a b"&del,y'''); shell='pwsh'; pass=$false },
+    @{ name='allowlist-r8c-pwsh-quote-pipe'; command=('cmd /c ''' + $ExecutablePath + ''' --config ''' + $ConfigPath + ''' ''x"|del y|rem"'''); shell='pwsh'; pass=$false },
+    # 第8回審査の指摘2: `(`の直後・集合の末尾の`^`の退避、U+180E、`for`と`/f`の間の区切り。
+    @{ name='allowlist-for-f-caret-set'; command='for /f %i in (^''del x^'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-caret-comma-switch'; command='for,/f %i in (^''del x^'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-caret-after-if'; command='if 1==1 for /f %i in (^''del x^'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-caret-usebackq'; command='for /f "usebackq" %i in (^`del x^`) do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-caret-semicolon-set'; command='for /f %i in (^;''del x'') do @echo %i'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-for-f-separator-set'; command=('for /f %i in (' + $mongolianVowelSeparator + '''del x'') do @echo %i'); shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    # 第8回審査の指摘4: Start-Processの起動先を`-Path:`・`-PSPath`・コロン形で渡す形。
+    @{ name='allowlist-start-process-path-colon'; command='Start-Process -Path:cmd -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-pspath'; command='Start-Process -PSPath cmd.exe -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-filepath-colon'; command='Start-Process -FilePath:cmd -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-abbreviation'; command='saps -Fi cmd -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    # 粗い規則（R8a）: 引用の中の`&`・`|`と、`"`の数が奇数の本文は拒否する。`2>&1`の形は通る。
+    @{ name='allowlist-coarse-quoted-ampersand'; command='cmd /c "echo ""a&b"""'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-coarse-odd-quotes'; command='cmd /c echo "a'; shell='cmd.exe'; pass=$false; reason='CMD-R8a' },
+    @{ name='allowlist-coarse-redirect-pass'; command='cmd /c dir 2>&1'; shell='cmd.exe'; pass=$true },
+    # 第9回審査: オプション中の`in`・`do`、共通パラメーターで位置がずれる起動先（基準でも拒否する形は新でも拒否する）。
+    @{ name='allowlist-for-f-delims-do'; command='for /f "delims=do" %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-for-f-delims-caret-do'; command='for /f delims^=do %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-for-f-delims-in-do'; command='for /f "tokens=* delims=in do" %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-for-f-usebackq-delims-do'; command=('for /f "usebackq delims=do" %i in (' + [char]96 + 'del x' + [char]96 + ') do @echo %i'); shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-for-f-if-delims-do'; command='if 1==1 for /f "delims=do" %i in (''del x'') do @echo %i'; shell='cmd.exe'; pass=$false },
+    # 第10回審査: 区切りで直結した for、`if`の条件の`=`、末尾の`.`・空白を付けた起動先、shell未指定の名前の代入。
+    @{ name='allowlist-glued-for-if-comma'; command='if 1==1,for /f %i in (''del x'') do echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-glued-for-do-comma'; command='for %a in (1) do,for /f %i in (''del x'') do echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-glued-for-do-equals'; command='for %a in (1) do=for /f %i in (''del x'') do echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-glued-for-else-comma'; command='if 1==2 (echo) else,for /f %i in (''del x'') do echo %i'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-if-spaced-equals-del'; command='if 1 == 1=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-equ-equals-del'; command='if 1 equ 1=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-exist-equals-del'; command='if exist a=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-defined-equals-del'; command='if defined a=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-errorlevel-equals-del'; command='if errorlevel 0=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-start-process-cmd-exe-dot'; command='Start-Process cmd.exe. ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-cmd-exe-space'; command='Start-Process ''cmd.exe '' ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-bat-dot'; command='Start-Process -FilePath x.bat. -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-cmd-exe-backslash-dot'; command='Start-Process ''cmd.exe\.'' ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-cmd-exe-backslash'; command='Start-Process -FilePath ''cmd.exe\'' -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-cmd-exe-slash-dot'; command='Start-Process -FilePath:''cmd.exe/.'' -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-cmd-exe-backslash-dot-space'; command='saps ''cmd.exe\. '' ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-bash-pwsh-start-process-backslash'; command='pwsh -c "Start-Process ''cmd.exe\.'' ''/c del x''"'; shell='bash'; pass=$false },
+    @{ name='allowlist-coarse-for-split-statements'; command='echo for & echo /f it''s'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-coarse-for-caret-spelling'; command='f^or;^/F %a in (''del x'') do echo %a'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-coarse-for-semicolon-pair'; command='@for ;;/f "usebackq" %a in (''del x'') do echo %a'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-semicolon-del'; command='@ if ;1==1 del x'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-do-if-semicolon-del'; command='for %a in (1) do if ;1==1 del x'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-if-if-semicolon-del'; command='if 1==1 if ;1==1 del x'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-unspecified-call-assignment'; command='call=^^^del x'; pass=$false; bashPass=$true },
+    @{ name='allowlist-unspecified-if-assignment'; command='if=1==1 del x'; pass=$false; bashPass=$true },
+    @{ name='allowlist-if-quoted-equals-deny'; command='if "a=b"=="c" echo x'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-call-semicolon-caret'; command='call;^del x'; shell='cmd.exe'; pass=$false },
+    @{ name='allowlist-if-equals-rhs-del'; command='if 1==1=del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-if-equals-rhs-caret-del'; command='if 1==1=^del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-start-process-ea-cmd'; command='Start-Process -ea 0 cmd ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-ov-cmd'; command='Start-Process -ov o cmd ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-saps-wa-cmd-exe'; command='saps -wa 0 cmd.exe ''/c del x'''; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-args-first'; command='Start-Process -Args ''/c del x'' cmd'; shell='pwsh'; pass=$false },
+    @{ name='allowlist-start-process-runas-x'; command='Start-Process -RunAs x cmd ''/c del x'''; shell='pwsh'; pass=$false },
+    # B の追加規則: 起動先の語の`( $ @ {`・空のコロン形（R11）と、`call`直後の`^`（R9）。
+    @{ name='allowlist-start-process-paren-colon'; command='Start-Process -FilePath:(Get-Command cmd) -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-paren-positional'; command='saps (Get-Command cmd) -ArgumentList ''/c del x'''; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-empty-colon'; command='Start-Process -FilePath:'; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-arglist-ok'; command='Start-Process notepad.exe -ArgumentList ''a b'''; shell='pwsh'; pass=$true },
+    @{ name='allowlist-call-caret-name'; command='call ^^^del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-call-comma-caret'; command='call,^^^del x'; shell='cmd.exe'; pass=$false; reason='CMD-R9' },
+    @{ name='allowlist-call-plain-pass'; command='call echo a'; shell='cmd.exe'; pass=$true },
+    @{ name='allowlist-start-process-no-target'; command='Start-Process -Wait'; shell='pwsh'; pass=$false; reason='CMD-R11' },
+    @{ name='allowlist-start-process-notepad-colon'; command='Start-Process -Path:notepad.exe'; shell='pwsh'; pass=$true },
+    # 正規のPrunlet CLI（配置済みのexeと設定）。二重に囲んだCMD形と、管理者起動の固定形。
+    @{ name='allowlist-canonical-double-quoted'; command=('cmd.exe /d /c ""' + $ExecutablePath + '" --config "' + $ConfigPath + '" delete --paths-file "' + $pathsJson + '""'); shell='cmd.exe'; pass=$true }
+)
+# 正規のPrunlet CLI呼出し（誤って拒否すると削除経路が止まる）。実在しない設定・出力先で、hookは検査するだけである。
+$canonicalCli = 'C:\Users\example\AppData\Local\PrunletApp\current\prunlet.exe'
+$canonicalConfig = 'C:\Users\example\.local\Prunlet\config.json'
+$cases += @(
+    @{ name='cmdrule-canonical-git-bash'; command=('cmd.exe //d //c "{0} --config {1} delete --recursive --paths-file C:\x\y.json"' -f $canonicalCli, $canonicalConfig); pass=$true },
+    @{ name='cmdrule-canonical-git-bash-call'; command=('cmd.exe //d //c call "{0}" --config "{1}" delete --paths-file "C:\x\y.json"' -f $canonicalCli, $canonicalConfig); pass=$true },
+    @{ name='cmdrule-canonical-cmd'; command=('cmd.exe /d /c "{0} --config {1} delete --paths-file C:\x\y.json"' -f $canonicalCli, $canonicalConfig); shell='cmd.exe'; pass=$true },
+    @{ name='cmdrule-canonical-cmd-call'; command=('call "{0}" --config "{1}" delete --paths-file "C:\x\y.json"' -f $canonicalCli, $canonicalConfig); shell='cmd.exe'; pass=$true },
+    @{ name='cmdrule-canonical-pwsh'; command=('cmd.exe /d /c "{0} --config {1} delete --paths-file C:\x\y.json"' -f $canonicalCli, $canonicalConfig); shell='pwsh'; pass=$true }
 )
 
 $results = [Collections.Generic.List[object]]::new()
