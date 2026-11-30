@@ -1,6 +1,6 @@
 # レジストリの削除
 
-レジストリは[専用設計](../../DESIGN.md#レジストリの削除と復元)のstage・snapshot・永続化・commit順、完全security bytes照合、schema 5の作成時からの非公開ACL、曖昧状態の保全を維持する。非トランザクション削除へのfallbackを追加しない。`restore`（`registry-restore`の別名）・`operations`・`purge`・`maintain`はレジストリ専用（`maintain`の末尾の自アプリ一時物の整理を除く）で、MCPは5ツールを維持する。レジストリ記録は`backupDirectory/.registry-records-v1/{id}`へ置き、manifestの`MetadataRoot`は共通基点を保持する。保存・公開・未commit分類は[registry-snapshot-publication.md](registry-snapshot-publication.md)、リンクとClasses aliasは[registry-link-alias-guard.md](registry-link-alias-guard.md)を読む。
+レジストリは[専用設計](../../DESIGN.md#レジストリの削除と復元)のstage・snapshot・永続化・commit順、完全security bytes照合、schema 5の作成時からの非公開ACL、曖昧状態の保全を維持する。非トランザクション削除へのfallbackを追加しない。`restore`（`registry-restore`の別名）・`operations`・`purge`・`maintain`はレジストリ専用（`maintain`の末尾の自アプリ一時物の整理を除く）で、MCPは5ツールを維持する。結果不明・検証不能な記録を本人が解除する`registry-acknowledge`はCLI専用とし、MCPのツール・AI向け案内・hookの案内・installer・定期保守などの自動経路から呼ばず、勧めない（契約は[設計](../design/registry-delete-restore.md#結果不明検証不能な記録の明示確認)）。レジストリ記録は`backupDirectory/.registry-records-v1/{id}`へ置き、manifestの`MetadataRoot`は共通基点を保持する。保存・公開・未commit分類は[registry-snapshot-publication.md](registry-snapshot-publication.md)、リンクとClasses aliasは[registry-link-alias-guard.md](registry-link-alias-guard.md)を読む。
 
 ## 保護アクセス
 

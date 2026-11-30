@@ -1,6 +1,6 @@
 # Registry deletion and restoration (Windows)
 
-Permitted local HKCU, HKLM and HKU keys or values can be backed up and deleted in an explicitly specified 32- or 64-bit view. Give the key path as an absolute path, and pass exactly one after `--`. Without `--value-name` the key is the target; with it, the literal value name is. The default value has an empty name, so use `--value-name=`, which PowerShell does not drop. Value deletion cannot be combined with `--recursive`; deleting a key with subkeys requires it. A colon in a key name can be given as is, and names containing `%5C` and the like are taken literally, with no URL decoding.
+Permitted local HKCU, HKLM and HKU keys or values can be backed up and deleted in an explicitly specified 32- or 64-bit view. Give the key path as an absolute path, and pass exactly one after `--`. Without `--value-name` the key is the target; with it, the literal value name is. The default value has an empty name, so use `--value-name=`, which PowerShell does not drop. Value deletion cannot be combined with `--recursive`; deleting a key with subkeys requires it. A colon in a key name can be given as is, and names containing `%5C` and the like are taken literally, with no URL decoding. A key path whose key names contain `/` is rejected, to avoid confusion with a path separator; such a key is deleted and restored together with its parent through `--recursive` on the parent. Value names may contain `/`.
 
 ```text
 prunlet --config <absolute path> registry-delete --view 64 --dry-run -- HKCU:\Software\Example

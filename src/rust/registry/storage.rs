@@ -492,6 +492,7 @@ pub fn recovery_control_held<T: Serialize>(path: &Path, value: &T) -> Result<Hel
     #[cfg(test)]
     let control_binding = [
         (".registry-migration.json", "migration"),
+        (".registry-acknowledgement.json", "acknowledgement"),
         (".terminal.json", "terminal"),
         (".terminal-cleanup.json", "terminal-cleanup"),
     ]
@@ -904,6 +905,11 @@ impl<'a> Store<'a> {
         self.record_at(id, &self.root.join(id))
     }
     pub fn record_at(&self, id: &str, path: &Path) -> Result<Record> {
+        self.record_at_skipping(id, path, &[])
+    }
+    // 確認（registry-acknowledge）専用。所有予約のないpending本文だけを読取りから除く。
+    // 通常の経路は`record_at`を使い、予約のないpendingを受理しない。
+    pub fn record_at_skipping(&self, id: &str, path: &Path, skip: &[String]) -> Result<Record> {
         operation_id(id)?;
         let parent = directory(path)?;
         let lock_path = path.join("operation.lock");
@@ -926,7 +932,8 @@ impl<'a> Store<'a> {
         let mut held = vec![manifest];
         let mut receipts = HashSet::new();
         for name in win::directory_names(parent.raw())? {
-            if matches!(name.as_str(), MANIFEST | SNAPSHOT | "operation.lock") {
+            if matches!(name.as_str(), MANIFEST | SNAPSHOT | "operation.lock") || skip.contains(&name)
+            {
                 continue;
             }
             if let Some(final_name) = publication_final(&name)? {
@@ -1302,6 +1309,10 @@ impl<'a> Store<'a> {
     //   固定handleで測った実サイズを数える。本文を権威にせず、削除もしない（検証できないものは保全）。
     // - emptyはoperation.lockだけ（またはmember無し）の記録で、discard_empty_recordで整理できる。
     pub fn unpublished(&self, id: &str) -> Result<Unpublished> {
+        self.unpublished_skipping(id, &[])
+    }
+    // 確認（registry-acknowledge）専用。所有予約のないpending本文だけを分類から除く。
+    pub fn unpublished_skipping(&self, id: &str, skip: &[String]) -> Result<Unpublished> {
         operation_id(id)?;
         let path = self.root.join(id);
         let parent = directory(&path)?;
@@ -1309,7 +1320,8 @@ impl<'a> Store<'a> {
             !exists(&path.join(MANIFEST))?,
             "Registry record has a published manifest."
         );
-        let names = win::directory_names(parent.raw())?;
+        let mut names = win::directory_names(parent.raw())?;
+        names.retain(|n| !skip.contains(n));
         ensure!(
             names.is_empty() || names.iter().any(|n| n == "operation.lock"),
             "Registry record without its lock has members; retained."
@@ -1509,16 +1521,16 @@ pub fn receipt_parts(name: &str) -> Option<(&str, &str)> {
         None
     }
 }
-fn is_final(name: &str) -> bool {
+pub(super) fn is_final(name: &str) -> bool {
     matches!(name, MANIFEST | SNAPSHOT) || receipt_parts(name).is_some()
 }
-fn owner_name(name: &str) -> String {
+pub(super) fn owner_name(name: &str) -> String {
     format!(".registry-publication-{name}.json")
 }
-fn pending_name(name: &str) -> String {
+pub(super) fn pending_name(name: &str) -> String {
     format!(".registry-pending-{name}")
 }
-fn publication_final(name: &str) -> Result<Option<String>> {
+pub(super) fn publication_final(name: &str) -> Result<Option<String>> {
     let final_name = if let Some(x) = name
         .strip_prefix(".registry-publication-")
         .and_then(|s| s.strip_suffix(".json"))
@@ -2064,6 +2076,10 @@ mod tests {
     }
     #[test]
     fn interrupted_manifest_and_receipt_rebind_only_the_reserved_timestamp() -> Result<()> {
+        // checkpointを使う他のテストと設置・解除が重ならないよう順に実行する。
+        let _serial = super::super::CHECKPOINT_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (_parents, base) = external_base("registry-timestamp-retry")?;
         eprintln!("Timestamp owner retry fixture retained: {}", base.display());
         let config = config_for(&base);

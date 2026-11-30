@@ -14,6 +14,7 @@
   "Restore recycled items using Windows Recycle Bin; permanently deleted items cannot be restored there.": "휴지통으로 이동한 항목은 Windows 휴지통에서 복원합니다. 영구 삭제된 항목은 그곳에서 복원할 수 없습니다.",
   "Registry snapshots retain the configured 7-day / 1 GiB defaults.": "레지스트리 snapshot은 설정된 기본값인 7일 / 1 GiB 동안 보관됩니다.",
   "Maintain and purge manage registry recovery only; inspection is the default.": "maintain과 purge는 레지스트리 복구 데이터만 관리하며, 기본 동작은 점검입니다.",
+  "Registry-acknowledge acknowledges one stopped registry operation without deciding its outcome (restore and purge are refused afterwards); run again to rebind it if the record changed or to retire it once settled; inspection is the default.": "registry-acknowledge는 멈춘 레지스트리 작업 1건을 결과를 정하지 않고 확인 처리하여 해제합니다(이후 restore와 purge는 거부됩니다). 기록이 바뀌었다면 다시 실행해 확인을 다시 연결하고, 이미 확정되었다면 확인 기록을 제거합니다. 기본 동작은 점검입니다.",
   "Migrate discards owned legacy file recovery data through Windows Recycle Bin; registry recovery stays protected.": "migrate는 소유가 확인된 이전 파일 복구 데이터를 Windows 휴지통으로 폐기합니다. 레지스트리 복구 데이터는 계속 보호됩니다.",
   "After checking an interrupted discard, use migrate --apply --retry-legacy-discard to explicitly acknowledge retry.": "중단된 폐기를 확인한 후 migrate --apply --retry-legacy-discard로 재시도를 명시적으로 승인합니다.",
   "Restore and registry-restore accept registry operation IDs and never overwrite existing keys or values.": "restore와 registry-restore는 레지스트리 작업 ID를 받으며, 기존 키나 값을 덮어쓰지 않습니다.",

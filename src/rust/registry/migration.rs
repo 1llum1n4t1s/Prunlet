@@ -186,6 +186,10 @@ pub fn ensure_available(store: &Store, id: &str) -> Result<()> {
     }
     let migrated = move_operation(store, id, true)?;
     ensure!(
+        migrated.status != "acknowledged",
+        "Registry operation is acknowledged; the command is refused and the record is retained."
+    );
+    ensure!(
         migrated.status == "migrated",
         "{}",
         migrated
@@ -226,10 +230,28 @@ fn move_operation(store: &Store, id: &str, apply: bool) -> Result<MigrationOpera
         ensure!(has_source, "Legacy registry operation is absent.");
         let record = store.record_at(id, &source)?;
         if record.ambiguous() {
+            // 本人が確認した旧記録は、束縛が一致する間だけ移動せずに保全し、準備状態を止めない。
+            match super::acknowledgement::matching(store, id) {
+                Ok(Some(ack)) if ack.location == "legacy" => {
+                    result.status = "acknowledged".into();
+                    return Ok(result);
+                }
+                Ok(Some(_)) => {
+                    result.error = Some(
+                        "The registry acknowledgement describes another location; source and snapshot retained.".into(),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    result.error = Some(format!(
+                        "Registry acknowledgement differs; source and snapshot retained: {e}"
+                    ));
+                }
+            }
             result.status = "retained".into();
-            result.error = Some(
-                "Registry transaction outcome is ambiguous; source and snapshot retained.".into(),
-            );
+            result.error.get_or_insert_with(|| {
+                "Registry transaction outcome is ambiguous; source and snapshot retained.".into()
+            });
             return Ok(result);
         }
         if !apply {
@@ -379,7 +401,10 @@ pub fn execute(config: &Config, args: &Value, progress: Option<Progress>) -> Res
     for id in ids {
         match move_operation(&store, &id, apply) {
             Ok(operation) => {
-                if !matches!(operation.status.as_str(), "migrated" | "would_migrate") {
+                if !matches!(
+                    operation.status.as_str(),
+                    "migrated" | "would_migrate" | "acknowledged"
+                ) {
                     result.registry_ready = false;
                 }
                 result.operations.push(operation);
@@ -417,16 +442,11 @@ pub fn execute(config: &Config, args: &Value, progress: Option<Progress>) -> Res
             previous.as_ref().unwrap().retained_count
         ));
     }
-    crate::migration::files(
-        config,
-        apply,
-        !evaluated
-            || previous
-                .as_ref()
-                .is_none_or(|s| s.legacy_file_policy_version != 2),
-        retry,
-        &mut result,
-    )?;
+    let scan_central = !evaluated
+        || previous
+            .as_ref()
+            .is_none_or(|s| s.legacy_file_policy_version != 2);
+    crate::migration::files(config, apply, scan_central, retry, &mut result)?;
     if result
         .operations
         .iter()
@@ -439,7 +459,7 @@ pub fn execute(config: &Config, args: &Value, progress: Option<Progress>) -> Res
         state.registry_ready = result.registry_ready;
         state.assessment_complete = true;
         state.complete = result.complete;
-        state.retained_count = result
+        let current: u32 = result
             .operations
             .iter()
             .filter(|o| {
@@ -448,6 +468,13 @@ pub fn execute(config: &Config, args: &Value, progress: Option<Progress>) -> Res
             })
             .count()
             .try_into()?;
+        // 中央の旧領域を走査しなかった実行では、以前に保持した旧記録を今回は数えていない。
+        // online storeは毎回数えるため、合算せず大きい方を引き継いで二重計上を避ける。
+        // 明示のmigrate --applyで中央を走査し直したときに今回の件数へ戻る。
+        state.retained_count = match previous.as_ref() {
+            Some(s) if !scan_central => current.max(s.retained_count),
+            _ => current,
+        };
         state.legacy_file_policy_version = 2;
         store.save_state(&state)?;
     }

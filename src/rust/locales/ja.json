@@ -14,6 +14,7 @@
   "Restore recycled items using Windows Recycle Bin; permanently deleted items cannot be restored there.": "ごみ箱へ移した項目は Windows のごみ箱から復元します。完全に削除した項目はそこから復元できません。",
   "Registry snapshots retain the configured 7-day / 1 GiB defaults.": "レジストリの snapshot は、設定された既定の7日・1 GiB で保持します。",
   "Maintain and purge manage registry recovery only; inspection is the default.": "maintain と purge はレジストリの復元データだけを管理し、既定は点検のみです。",
+  "Registry-acknowledge acknowledges one stopped registry operation without deciding its outcome (restore and purge are refused afterwards); run again to rebind it if the record changed or to retire it once settled; inspection is the default.": "registry-acknowledge は、止まったレジストリ操作1件を、結果を決めずに確認済みとして解除します（以後 restore・purge は拒否されます）。記録が変わった場合は再実行で束縛し直し、確定済みなら確認記録を取り除きます。既定は点検のみです。",
   "Migrate discards owned legacy file recovery data through Windows Recycle Bin; registry recovery stays protected.": "migrate は、所有を確認した旧ファイル復元データを Windows のごみ箱へ破棄します。レジストリの復元データは保護されたままです。",
   "After checking an interrupted discard, use migrate --apply --retry-legacy-discard to explicitly acknowledge retry.": "中断した破棄を確認したあと、migrate --apply --retry-legacy-discard で再試行を明示的に承認します。",
   "Restore and registry-restore accept registry operation IDs and never overwrite existing keys or values.": "restore と registry-restore はレジストリの操作 ID を受け付け、既存のキーや値を上書きしません。",

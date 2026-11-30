@@ -67,6 +67,8 @@ pub fn run(args: Vec<OsString>, mut host: Host) -> i32 {
             .collect();
         return crate::app_update::run_velopack_hook(&lossy);
     }
+    // Unicode変換の失敗もmcp起動ならstderrへ出し、プロトコルのstdoutを保つ。判定は変換前に行う。
+    let mcp_start = args.len() >= 3 && args[0] == "--config" && args[2].to_string_lossy() == "mcp";
     let args: Result<Vec<String>> = args
         .into_iter()
         .map(|v| {
@@ -78,7 +80,7 @@ pub fn run(args: Vec<OsString>, mut host: Host) -> i32 {
         Ok(v) => v,
         Err(e) if host == Host::Hook || hook_command => return hook_start_denied(&e.to_string()),
         Err(e) => {
-            write_error(&e, false);
+            write_error(&e, mcp_start);
             return 1;
         }
     };
@@ -399,7 +401,9 @@ fn parse_command(command: &str, args: &[String]) -> Result<Value> {
                 };
                 offset += 1;
             }
-            Ok(json!({"paths":targets(args,offset,PathLimit::Sync)?,"dryRun":dry_run,"recursive":recursive}))
+            Ok(
+                json!({"paths":targets(args,offset,PathLimit::Sync)?,"dryRun":dry_run,"recursive":recursive}),
+            )
         }
         "delete-queue" => {
             let recursive = args.first().is_some_and(|a| a == "--recursive");
@@ -482,6 +486,17 @@ fn parse_command(command: &str, args: &[String]) -> Result<Value> {
                 (1..=2).contains(&args.len())
                     && (args.len() == 1 || matches!(args[1].as_str(), "--dry-run" | "--apply")),
                 "Use purge <operation-id> [--dry-run | --apply]."
+            );
+            Ok(json!({"operationId":args[0],"apply":args.len()==2 && args[1]=="--apply"}))
+        }
+        // 止まった記録を、結果を決めずに確認済みとして解除する。再実行で束縛し直しまたは取り除きもする。
+        // id は1件だけ、既定は dry-run（purge と同じ受け渡し）。
+        "registry-acknowledge" => {
+            ensure!(
+                (1..=2).contains(&args.len())
+                    && !args[0].starts_with("--")
+                    && (args.len() == 1 || matches!(args[1].as_str(), "--dry-run" | "--apply")),
+                "Use registry-acknowledge <operation-id> [--dry-run | --apply]."
             );
             Ok(json!({"operationId":args[0],"apply":args.len()==2 && args[1]=="--apply"}))
         }
@@ -696,6 +711,50 @@ mod tests {
         assert_eq!(run(other, Host::Cli), 1);
     }
 
+    // mcp起動の引数がUnicodeでない場合も、エラーはstderrへ出してプロトコルのstdoutを空に保つ。
+    // process stdoutを確かめるため、このテスト自身を子processとして起動し、目印より後の出力を調べる。
+    #[cfg(windows)]
+    #[test]
+    fn invalid_unicode_mcp_arguments_keep_stdout_empty() {
+        use std::os::windows::ffi::OsStringExt;
+        const CHILD: &str = "PRUNLET_TEST_INVALID_UNICODE_MCP_CHILD";
+        const MARK: &str = "<<prunlet-child-start>>";
+        if std::env::var_os(CHILD).is_some() {
+            let args = vec![
+                OsString::from("--config"),
+                OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800]),
+                OsString::from("mcp"),
+            ];
+            print!("{MARK}");
+            io::stdout().flush().unwrap();
+            let code = run(args, Host::Cli);
+            io::stdout().flush().unwrap();
+            std::process::exit(code);
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::invalid_unicode_mcp_arguments_keep_stdout_empty",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let after = stdout
+            .split_once(MARK)
+            .unwrap_or_else(|| panic!("child did not start: {stdout}"))
+            .1;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(after.is_empty(), "stdout was written: {after}");
+        assert!(
+            stderr.contains("Arguments must be valid Unicode."),
+            "{stderr}"
+        );
+    }
+
     #[test]
     fn retired_delete_option_is_an_unknown_option() {
         let error = parse_command(
@@ -716,6 +775,47 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn registry_acknowledge_accepts_one_id_with_optional_mode() {
+        let parse = |args: &[&str]| {
+            parse_command(
+                "registry-acknowledge",
+                &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            parse(&["op1"]).unwrap(),
+            json!({"operationId":"op1","apply":false})
+        );
+        assert_eq!(
+            parse(&["op1", "--dry-run"]).unwrap(),
+            json!({"operationId":"op1","apply":false})
+        );
+        assert_eq!(
+            parse(&["op1", "--apply"]).unwrap(),
+            json!({"operationId":"op1","apply":true})
+        );
+        for bad in [
+            &[][..],
+            &["--apply"],
+            &["--dry-run"],
+            &["op1", "--apply", "--apply"],
+            &["op1", "--dry-run", "--dry-run"],
+            &["op1", "--dry-run", "--apply"],
+            &["op1", "--apply", "--dry-run"],
+            &["op1", "op2"],
+            &["op1", "op2", "--apply"],
+            &["op1", "--unknown"],
+            &["--unknown", "op1"],
+        ] {
+            let error = parse(bad).unwrap_err().to_string();
+            assert!(
+                error.starts_with("Use registry-acknowledge <operation-id>"),
+                "{bad:?}: {error}"
+            );
+        }
     }
 
     #[test]

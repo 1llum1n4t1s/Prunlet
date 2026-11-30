@@ -509,6 +509,63 @@ foreach ($mode in @('snapshot-hash','unknown-metadata','snapshot-ads','snapshot-
         }
     }
 }
+Case 'acknowledge-releases-pending-delete-without-deciding-outcome' {
+    # 想定する失敗: 確認前の削除受理、dry-runの書込み、確認後のrestore/purge受理と記録の変更、束縛が崩れた後の削除受理、
+    # 確定へ戻った後に確認記録が残ってrestoreを拒否し続けること。
+    Fixture; $op = Delete-Registry
+    $complete = Join-Path $op.Root 'registry-delete-complete.json'
+    $retained = Join-Path $script:CaseRoot 'retained-delete-complete.json'
+    [IO.File]::Move($complete,$retained)
+    $control = Join-Path (Split-Path -Parent $op.Root) ($op.Id + '.registry-acknowledgement.json')
+    $hash = Digest $op.Payload
+    # 拒否された対象は残し、拒否を別経路で消さない。run全体のfixtureはスクリプト末尾のCLI清掃で消す。
+    function Assert-NextDeleteRefused([string]$Message) {
+        if (!(Exists)) { Fixture }
+        $refused = Invoke-RegistryCli (@('registry-delete','--view','64','--recursive','--',$script:Path))
+        Assert-True ($refused.ExitCode -ne 0 -and (Exists)) $Message
+    }
+    function Assert-RecordUnchanged([string]$Message) {
+        Assert-True ([IO.File]::Exists($op.Payload) -and (Digest $op.Payload) -ceq $hash -and [IO.File]::Exists($op.Manifest) -and ![IO.File]::Exists($complete)) $Message
+    }
+    Assert-NextDeleteRefused 'Second delete was accepted before acknowledgement.'
+    $dry = Invoke-RegistryCli @('registry-acknowledge',$op.Id)
+    Assert-True ($dry.ExitCode -eq 0 -and $dry.Json.items[0].status -ceq 'would_acknowledge' -and ![IO.File]::Exists($control)) "Acknowledge dry-run failed or wrote a control: $($dry.Stdout) $($dry.Stderr)"
+    Assert-RecordUnchanged 'Acknowledge dry-run changed the record.'
+    $applied = Invoke-RegistryCli @('registry-acknowledge',$op.Id,'--apply')
+    Assert-True ($applied.ExitCode -eq 0 -and $applied.Json.items[0].status -ceq 'acknowledged' -and [IO.File]::Exists($control)) "Acknowledge apply failed: $($applied.Stdout) $($applied.Stderr)"
+    $again = Invoke-RegistryCli @('registry-acknowledge',$op.Id,'--apply')
+    Assert-True ($again.ExitCode -eq 0 -and $again.Json.items[0].status -ceq 'already_acknowledged') "Repeated acknowledge was not idempotent: $($again.Stdout) $($again.Stderr)"
+    Assert-RecordUnchanged 'Acknowledge apply changed the record.'
+    # 確認後は次の削除が成功し、対象キーが実際に消える。
+    $second = Delete-Registry
+    Assert-True (!(Exists) -and $second.Id -cne $op.Id) 'Second delete did not remove the key after acknowledgement.'
+    # 確認はcommit結果を決めない。restore・purgeは拒否のまま、記録を保全する。
+    $restore = Invoke-RegistryCli @('restore',$op.Id)
+    Assert-True ($restore.ExitCode -ne 0) 'Acknowledged record was restored.'
+    $registryRestore = Invoke-RegistryCli @('registry-restore',$op.Id)
+    Assert-True ($registryRestore.ExitCode -ne 0) 'Acknowledged record was restored by registry-restore.'
+    foreach ($purge in @(@('purge',$op.Id),@('purge',$op.Id,'--apply'))) {
+        $purged = Invoke-RegistryCli $purge
+        Assert-True ($purged.ExitCode -ne 0) 'Acknowledged record was purged.'
+    }
+    Assert-RecordUnchanged 'Restore or purge refusal changed the acknowledged record.'
+    Assert-True ((Digest $op.Payload) -ceq $hash -and [IO.File]::Exists($control)) 'Acknowledged payload or control changed.'
+    # 束縛が崩れたら再び止まる。
+    [IO.File]::Move($retained,$complete)
+    Assert-NextDeleteRefused 'Delete was accepted after the acknowledgement binding changed.'
+    Assert-True ((Digest $op.Payload) -ceq $hash) 'Binding change altered the payload.'
+    # 確定へ戻った記録は止まっていないため、再実行で確認記録だけを取り除くと、restoreを通常どおり使える。
+    $retireDry = Invoke-RegistryCli @('registry-acknowledge',$op.Id)
+    Assert-True ($retireDry.ExitCode -eq 0 -and $retireDry.Json.items[0].status -ceq 'would_retire_acknowledgement' -and [IO.File]::Exists($control)) "Retire dry-run failed or removed the control: $($retireDry.Stdout) $($retireDry.Stderr)"
+    $retired = Invoke-RegistryCli @('registry-acknowledge',$op.Id,'--apply')
+    Assert-True ($retired.ExitCode -eq 0 -and $retired.Json.items[0].status -ceq 'acknowledgement_retired' -and ![IO.File]::Exists($control)) "Acknowledgement was not retired: $($retired.Stdout) $($retired.Stderr)"
+    Assert-True ((Digest $op.Payload) -ceq $hash -and [IO.File]::Exists($complete)) 'Retirement changed the record.'
+    # 復元先のキーが無い状態にしてから、確認記録のない記録を通常どおり復元する。
+    $null = Delete-Registry
+    Assert-True (!(Exists)) 'Delete after retirement did not remove the key.'
+    $null = Restore $op
+    Assert-True (Exists) 'Restore after retirement did not recreate the key.'
+}
 Case 'operations-explicit-purge-and-expiry' {
     Fixture; $op = Delete-Registry
     $operations = Invoke-RegistryCli @('operations')

@@ -14,6 +14,7 @@
   "Restore recycled items using Windows Recycle Bin; permanently deleted items cannot be restored there.": "请通过 Windows 回收站恢复已回收的项目；永久删除的项目无法在那里恢复。",
   "Registry snapshots retain the configured 7-day / 1 GiB defaults.": "注册表快照按配置的默认值保留 7 天 / 1 GiB。",
   "Maintain and purge manage registry recovery only; inspection is the default.": "maintain 和 purge 只管理注册表恢复数据；默认仅做检查。",
+  "Registry-acknowledge acknowledges one stopped registry operation without deciding its outcome (restore and purge are refused afterwards); run again to rebind it if the record changed or to retire it once settled; inspection is the default.": "registry-acknowledge 会在不决定结果的前提下，将一项已停滞的注册表操作确认并解除（此后 restore 和 purge 会被拒绝）。若记录已变化，再次运行可重新绑定确认；若记录已确定，则移除确认记录。默认仅做检查。",
   "Migrate discards owned legacy file recovery data through Windows Recycle Bin; registry recovery stays protected.": "migrate 会把已确认归属的旧版文件恢复数据丢弃到 Windows 回收站；注册表恢复数据仍受保护。",
   "After checking an interrupted discard, use migrate --apply --retry-legacy-discard to explicitly acknowledge retry.": "确认中断的丢弃后，使用 migrate --apply --retry-legacy-discard 明确确认重试。",
   "Restore and registry-restore accept registry operation IDs and never overwrite existing keys or values.": "restore 和 registry-restore 接受注册表操作 ID，绝不覆盖现有的键或值。",

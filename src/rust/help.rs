@@ -43,6 +43,7 @@ prunlet --config <absolute-json-path> registry-reconcile <operation-id>
 prunlet --config <absolute-json-path> registry-restore <operation-id> [--access-mode <normal|backupRestore>]
 prunlet --config <absolute-json-path> restore <registry-operation-id> [--access-mode <normal|backupRestore>]
 prunlet --config <absolute-json-path> purge <operation-id> [--dry-run | --apply]
+prunlet --config <absolute-json-path> registry-acknowledge <operation-id> [--dry-run | --apply]
 prunlet --config <absolute-json-path> maintain [--dry-run | --apply] [--audit-records]
 prunlet --config <absolute-json-path> operations
 prunlet --config <absolute-json-path> migrate [--dry-run | --apply [--if-needed | --retry-legacy-discard]]
@@ -65,6 +66,7 @@ Other recycling failures do not trigger permanent deletion. Dry-run cannot predi
 Restore recycled items using Windows Recycle Bin; permanently deleted items cannot be restored there.
 Registry snapshots retain the configured 7-day / 1 GiB defaults.
 Maintain and purge manage registry recovery only; inspection is the default.
+Registry-acknowledge acknowledges one stopped registry operation without deciding its outcome (restore and purge are refused afterwards); run again to rebind it if the record changed or to retire it once settled; inspection is the default.
 Migrate discards owned legacy file recovery data through Windows Recycle Bin; registry recovery stays protected.
 After checking an interrupted discard, use migrate --apply --retry-legacy-discard to explicitly acknowledge retry.
 Restore and registry-restore accept registry operation IDs and never overwrite existing keys or values.

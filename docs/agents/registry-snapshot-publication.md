@@ -22,4 +22,5 @@
 - 正式manifestの公開前の記録は、snapshotの所有予約の長さ（予約がなければ実サイズ）を容量に数えて本文を保全し、lockだけの記録だけを整理する。receiptの予約や未知memberを持つ記録は容量不明として保全する。
 - 正式intentの公開後の失敗は`ambiguous`とし、`purge`で除去できるとは案内しない。complete公開後の失敗は完了済みと示す。delete・restoreの失敗時warningは、保存済みの記録を読み直して正式manifest・intent・completeの有無で決める（分類だけに使い、`not_committed`へ戻さない）。
 - purge intentがありsnapshotもcomplete receiptもない記録は、`maintain --apply`が共通ロックの排他下でpurge completeを公開して閉じる。走査は1件の名前確認の失敗でmaintain全体を止めず、その項目を容量不明のwarningとして保全する。
+- 確認記録（`<id>.registry-acknowledgement.json`、`registry-acknowledge`）は、記録の全memberを束縛する本文を決定的に保つ（時刻・乱数を入れず、dry-runと公開が同じ本文になる）。中断したpendingの再公開は、同じ記録から本文を再構成して既存prefixとの一致を検証する。束縛が一致する間は記録を凍結し、cleanup・消費・discard・terminal化をしない。restore・purge・scanの入口で確認記録の有無を先に調べて守り、壊れた確認記録も保全のため拒否する。束縛が崩れたら元の止まりへ戻し、記録と確認記録を変更しない（戻すのは`registry-acknowledge`の再実行で、止まったままなら束縛し直し、確定済みなら`storage::remove`で確認記録だけを取り除く）。長さ0を許す確認memberは`operation.lock`とpending本文（公開中に止まった予約ありの空pendingを含む）だけである。対象は`ambiguous`と所有予約のない`.registry-pending-`本文に限り、予約ファイルの破損・空、改変の疑い、その他の読めない理由へ広げない。
 - 消費するmetadataの削除はPOSIX削除を先に要求する。非対応のファイルシステムだけが従来の削除設定へ戻る。`storage-migration-v1.json`が空・途中終了なら`migration_required:`として`migrate --apply`を示す。

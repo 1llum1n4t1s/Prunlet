@@ -1,5 +1,7 @@
 //! Windowsレジストリの退避と復元。ファイル削除とは別namespaceのschema 5を保持する。
 #[cfg(windows)]
+mod acknowledgement;
+#[cfg(windows)]
 mod migration;
 pub mod model;
 #[cfg(all(test, windows))]
@@ -7,6 +9,9 @@ type VerificationCheckpoint = std::sync::Arc<dyn Fn(&str, &str, &str) + Send + S
 #[cfg(all(test, windows))]
 static VERIFICATION_CHECKPOINT: std::sync::Mutex<Option<VerificationCheckpoint>> =
     std::sync::Mutex::new(None);
+// checkpointは全体で1つなので、設置するテスト同士が互いの設置・解除を壊さないよう順に実行する。
+#[cfg(all(test, windows))]
+pub(crate) static CHECKPOINT_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(all(test, windows))]
 pub(crate) fn verification_set_checkpoint(hook: Option<VerificationCheckpoint>) {
     *VERIFICATION_CHECKPOINT
@@ -139,7 +144,7 @@ fn execute_local_core(
     let create = match command {
         "registry-delete" => !dry,
         "registry-restore" | "registry-reconcile" => true,
-        "purge" | "maintain" => apply,
+        "purge" | "maintain" | "registry-acknowledge" => apply,
         _ => false,
     };
     let _coord = if create {
@@ -201,28 +206,28 @@ fn execute_local_core(
         "operations" => {
             store.require_ready()?;
             let mut out = vec![];
-            for id in store.ids()? {
-                if let Some(summary) = terminal::summary(&store, &id)? {
-                    out.push(summary);
-                    continue;
+            // 旧領域の確認記録はディレクトリを持たないため、確認記録の名前から加える。
+            let mut ids = store.ids()?;
+            for id in acknowledgement::control_ids(&store)? {
+                if !ids.contains(&id) {
+                    ids.push(id);
                 }
-                if !storage::exists(&store.root.join(&id).join(storage::MANIFEST))? {
-                    // manifest公開前の残骸も一覧全体を失敗させず、未commitとして示す。
-                    store.unpublished(&id)?;
-                    out.push(json!({"operationId":id,"lifecycleState":"not_committed","originalSchema":5,"terminalReason":null}));
-                    continue;
+            }
+            ids.sort();
+            for id in ids {
+                // scanと同じく記録単位で隔離する。読めない記録1件で一覧全体を失敗させず、
+                // 復元・削除できる状態とは示さずに、IDと読めない理由を付けて返す。
+                match operation_summary(&store, &id) {
+                    Ok(summary) => out.push(summary),
+                    Err(error) => out.push(json!({"operationId":id,"lifecycleState":"unreadable","originalSchema":null,"terminalReason":null,"error":error.to_string()})),
                 }
-                let record = store.record(&id)?;
-                let state = if record.not_committed() {
-                    "not_committed"
-                } else if record.ambiguous() {
-                    "ambiguous"
-                } else {
-                    "active"
-                };
-                out.push(json!({"operationId":id,"lifecycleState":state,"originalSchema":5,"terminalReason":null}));
             }
             Ok(json!({"operations":out}))
+        }
+        // 本人が指定した記録の止まりを解除する。require_readyは呼ばない（旧記録の確認はmigrate前に行う）。
+        // native sessionへは回さず、purgeと同じく通常の共通ロック下で実行する。
+        "registry-acknowledge" => {
+            acknowledgement::execute(&store, string(args, "operationId")?, apply)
         }
         "purge" => {
             let id = string(args, "operationId")?;
@@ -243,6 +248,39 @@ fn string<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args.get(name)
         .and_then(Value::as_str)
         .with_context(|| format!("Missing {name}"))
+}
+// operations一覧の1記録分。読めない場合はErrを返し、呼出元が記録単位で隔離する。
+#[cfg(windows)]
+fn operation_summary(store: &storage::Store, id: &str) -> Result<Value> {
+    if let Some(summary) = terminal::summary(store, id)? {
+        return Ok(summary);
+    }
+    // 本人が確認した記録は、束縛が一致する間だけacknowledgedと示す。照合できなければErr（unreadable）にする。
+    if let Some(summary) = acknowledgement::summary(store, id)? {
+        return Ok(summary);
+    }
+    if !storage::exists(&store.root.join(id).join(storage::MANIFEST))? {
+        // manifest公開前の残骸は未commitとして示す。
+        store.unpublished(id)?;
+        return Ok(
+            json!({"operationId":id,"lifecycleState":"not_committed","originalSchema":5,"terminalReason":null}),
+        );
+    }
+    let record = store.record(id)?;
+    let state = if record.not_committed() {
+        "not_committed"
+    } else if record.ambiguous() {
+        "ambiguous"
+    } else {
+        "active"
+    };
+    Ok(json!({"operationId":id,"lifecycleState":state,"originalSchema":5,"terminalReason":null}))
+}
+
+// 確認済みの記録に対するrestore・purgeの拒否項目。記録は読まず、保全する。
+#[cfg(windows)]
+fn acknowledged_refusal(action: &str) -> Value {
+    json!({"kind":null,"path":null,"status":"failed","error":format!("{action} refused: the registry operation is acknowledged and its record is retained."),"backupPath":null,"sha256":null,"size":null})
 }
 #[cfg(windows)]
 fn boolean(args: &Value, name: &str, default: bool) -> Result<bool> {
@@ -481,6 +519,12 @@ fn restore(
     mode: &str,
     scope: Option<model::Scope>,
 ) -> Result<Value> {
+    // 確認済みの記録は、読取りにも進めない。進むと公開の整理で確認時の束縛が崩れる。
+    if acknowledgement::present(store, id)? {
+        return Ok(
+            json!({"operationId":id,"items":[acknowledged_refusal("Restore")],"warnings":[]}),
+        );
+    }
     let mut record = store.record(id)?;
     let target = model::Target::new(
         &record.manifest.path,
@@ -671,6 +715,12 @@ fn restore_failure_warning(store: &storage::Store, id: &str, committed: bool) ->
 pub(super) fn purge(store: &storage::Store, id: &str, apply: bool) -> Result<Value> {
     // 下のパス存在確認より前にIDの形を検証し、走査形の入力でfilesystemへ触れない。
     model::operation_id(id)?;
+    // 確認済みの記録は、purgeに進めない。進むと公開の整理で確認時の束縛が崩れる。
+    if acknowledgement::present(store, id)? {
+        return Ok(
+            json!({"operationId":id,"dryRun":!apply,"purgedBytes":0,"items":[acknowledged_refusal("Purge")],"warnings":[]}),
+        );
+    }
     if !storage::exists(&store.root.join(id).join(storage::MANIFEST))? {
         return purge_unpublished(store, id, apply);
     }
@@ -857,6 +907,25 @@ fn scan(
                 if terminal::summary(store, &name)?.is_some() {
                     return Ok(());
                 }
+                // 本人が確認した記録は、束縛が一致する間だけ止まりを解除する。確認済みの記録は
+                // cleanup・消費・discard・terminal化のいずれもせず、警告も出さない（束縛が崩れるため）。
+                // 照合できなければ元の止まりへ戻し、記録と確認記録を一切変更せず保全する。
+                match acknowledgement::scan_record(store, &name) {
+                    acknowledgement::Scan::Held(held) => {
+                        bytes = bytes
+                            .checked_add(held)
+                            .context("Recovery capacity overflow")?;
+                        return Ok(());
+                    }
+                    acknowledgement::Scan::Broken(reason) => {
+                        known = false;
+                        warnings.push(format!(
+                            "Registry operation {name} acknowledgement differs; retained: {reason}"
+                        ));
+                        return Ok(());
+                    }
+                    acknowledgement::Scan::None => {}
+                }
                 if apply {
                     let _ = store.cleanup_publications(&name)?;
                 }
@@ -924,7 +993,32 @@ fn scan(
             }
             continue;
         }
-        match terminal::inspect_member(store, &name, apply) {
+        // 旧領域（legacy）の確認記録は記録ディレクトリがここにないため、通常の場所と同じ束縛の照合を
+        // この名前の分岐で行う。一致すれば容量に数え、崩れていれば元の止まりへ戻して警告する。
+        // migrateが準備済みで旧領域を走査しない経路でも、削除前のこのscanで必ず照合される。
+        match acknowledgement::scan_control(store, &name) {
+            Some(acknowledgement::Scan::Held(held)) => {
+                bytes = bytes
+                    .checked_add(held)
+                    .context("Recovery capacity overflow")?;
+                continue;
+            }
+            Some(acknowledgement::Scan::Broken(reason)) => {
+                known = false;
+                warnings.push(format!(
+                    "Registry control {name} acknowledgement differs; retained: {reason}"
+                ));
+                continue;
+            }
+            Some(acknowledgement::Scan::None) | None => {}
+        }
+        // 確認記録の名前は解析だけ行い、terminalの整理へ渡さない。
+        let handled = match acknowledgement::inspect_member(store, &name) {
+            Ok(true) => Ok(true),
+            Ok(false) => terminal::inspect_member(store, &name, apply),
+            Err(e) => Err(e),
+        };
+        match handled {
             Ok(true) => {}
             Ok(false) => {
                 known = false;
@@ -1833,6 +1927,899 @@ mod tests {
         // migrateが使う書込み（save_state）で自己修復できる。
         store.save_state(&saved)?;
         store.require_ready()?;
+        Ok(())
+    }
+
+    // 壊れた記録1件で一覧全体を失敗させず、正常な記録を返し、壊れた記録は理由付きで示す。
+    #[test]
+    fn operations_isolate_an_unreadable_record() -> Result<()> {
+        let config = uncommitted_fixture("operations-isolation")?;
+        let store = Store::open(&config, false)?;
+        let (good, _) = published_record(&store, &[])?;
+        let broken = uuid::Uuid::new_v4().simple().to_string();
+        drop(store.create_record(&broken)?);
+        let handle = sec::create_private_file(&store.root.join(&broken).join(MANIFEST))?;
+        storage::write_handle(handle.raw(), b"{not json")?;
+        drop(handle);
+        drop(store);
+        let operations = execute(&config, "operations", &json!({}), None)?;
+        let list = operations["operations"].as_array().unwrap();
+        ensure!(
+            list.iter().any(
+                |o| o["operationId"] == good.as_str() && o["lifecycleState"] == "not_committed"
+            ),
+            "Readable record was not listed: {operations}"
+        );
+        ensure!(
+            list.iter().any(|o| o["operationId"] == broken.as_str()
+                && o["lifecycleState"] == "unreadable"
+                && o["error"].as_str().is_some_and(|e| !e.is_empty())),
+            "Unreadable record was not reported: {operations}"
+        );
+        Ok(())
+    }
+
+    // 中央の旧領域を走査しないif-needed再実行でも、以前に保持した旧記録の件数と再確認の案内を失わない。
+    #[test]
+    fn if_needed_rerun_keeps_previously_retained_count() -> Result<()> {
+        let config = uncommitted_fixture("retained-count")?;
+        let store = Store::open(&config, true)?;
+        let mut state = store.state.clone();
+        state.registry_ready = true;
+        state.assessment_complete = true;
+        state.complete = false;
+        state.legacy_file_policy_version = 2;
+        state.retained_count = 2;
+        store.save_state(&state)?;
+        drop(store);
+        for round in 0..2 {
+            let result = execute(
+                &config,
+                "migrate",
+                &json!({"apply":true,"ifNeeded":true}),
+                None,
+            )?;
+            ensure!(
+                result["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|w| w.as_str().unwrap().contains("retained 2 file records")),
+                "Round {round} lost the retained warning: {result}"
+            );
+        }
+        let store = Store::open(&config, false)?;
+        let saved: storage::State =
+            storage::Held::read(&store.root.join("storage-migration-v1.json"))?.lifecycle()?;
+        ensure!(saved.retained_count == 2, "Retained count was not kept");
+        Ok(())
+    }
+
+    // ---- registry-acknowledge（止まりの明示解除）----
+    fn members(path: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>> {
+        let mut out = vec![];
+        for entry in std::fs::read_dir(path)? {
+            let entry = entry?;
+            out.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path())?,
+            ));
+        }
+        out.sort();
+        Ok(out)
+    }
+    fn acknowledge(config: &Config, id: &str, apply: bool) -> Result<Value> {
+        execute(
+            config,
+            "registry-acknowledge",
+            &json!({"operationId":id,"apply":apply}),
+            None,
+        )
+    }
+    fn ack_control(store: &Store, id: &str) -> std::path::PathBuf {
+        store
+            .root
+            .join(format!("{id}.registry-acknowledgement.json"))
+    }
+    // 所有予約のないpending本文（0バイト）を記録ディレクトリへ置く。
+    fn add_unreserved_pending(store: &Store, id: &str, final_name: &str) -> Result<()> {
+        drop(sec::create_private_file(
+            &store
+                .root
+                .join(id)
+                .join(format!(".registry-pending-{final_name}")),
+        )?);
+        Ok(())
+    }
+    fn failed(result: &Value) -> bool {
+        result["items"][0]["status"] == "failed"
+    }
+    // 確認前は止まり、確認後は記録を変えずに解除され、restore・purgeは拒否され、期限0の整理でも残る。
+    fn assert_acknowledged_flow(
+        config: &mut Config,
+        id: &str,
+        reasons: &[&str],
+        capacity: u64,
+    ) -> Result<()> {
+        let (dir, control) = {
+            let store = Store::open(config, false)?;
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(gate["reserved"] == false, "Not blocked before: {gate}");
+            (store.root.join(id), ack_control(&store, id))
+        };
+        let before = members(&dir)?;
+        let dry = acknowledge(config, id, false)?;
+        ensure!(
+            dry["items"][0]["status"] == "would_acknowledge"
+                && dry["acknowledgement"]["reasons"] == json!(reasons)
+                && !storage::exists(&control)?
+                && members(&dir)? == before,
+            "Dry-run wrote or misclassified: {dry}"
+        );
+        let done = acknowledge(config, id, true)?;
+        ensure!(
+            done["items"][0]["status"] == "acknowledged"
+                && done["acknowledgement"]["capacityBytes"] == capacity
+                && done["acknowledgement"]["sha256"] == model::hash(&std::fs::read(&control)?)
+                && done["warnings"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not decide"),
+            "Acknowledge failed: {done}"
+        );
+        {
+            let store = Store::open(config, false)?;
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == true
+                    && gate["maintenance"]["retainedBytesAfter"] == capacity
+                    && gate["maintenance"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
+                "Still blocked after acknowledgement: {gate}"
+            );
+        }
+        ensure!(members(&dir)? == before, "Record changed.");
+        let operations = execute(config, "operations", &json!({}), None)?;
+        let listed = operations["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["operationId"] == id)
+            .context("Operation was not listed")?;
+        ensure!(
+            listed["lifecycleState"] == "acknowledged"
+                && listed["acknowledgedReasons"] == json!(reasons),
+            "Unexpected operations: {operations}"
+        );
+        let restore = execute(config, "registry-restore", &json!({"operationId":id}), None)?;
+        ensure!(failed(&restore), "Restore was not refused: {restore}");
+        for apply in [false, true] {
+            let purge = execute(
+                config,
+                "purge",
+                &json!({"operationId":id,"apply":apply}),
+                None,
+            )?;
+            ensure!(failed(&purge), "Purge was not refused: {purge}");
+        }
+        let again = acknowledge(config, id, true)?;
+        ensure!(
+            again["items"][0]["status"] == "already_acknowledged",
+            "Repeat was not idempotent: {again}"
+        );
+        // 期限0でも整理は確認済みの記録に触れず、complete=trueのまま保全する。
+        config.data.retention_days = 0;
+        let store = Store::open(config, false)?;
+        let kept = maintain(&store, true, 0, false)?;
+        ensure!(
+            kept["complete"] == true && kept["capacityKnown"] == true,
+            "Maintenance was not complete: {kept}"
+        );
+        ensure!(members(&dir)? == before, "Maintenance changed the record.");
+        Ok(())
+    }
+    #[test]
+    fn acknowledge_releases_an_ambiguous_record_and_keeps_it() -> Result<()> {
+        let mut config = uncommitted_fixture("ack-ambiguous")?;
+        let store = Store::open(&config, false)?;
+        let (id, size) = published_record(&store, &[("delete", "intent")])?;
+        drop(store);
+        assert_acknowledged_flow(&mut config, &id, &["ambiguous"], size)?;
+        config.data.retention_days = 7;
+        // reconcileは確認後も結果不明のまま示す。
+        let reconcile = execute(
+            &config,
+            "registry-reconcile",
+            &json!({"operationId":id}),
+            None,
+        )?;
+        ensure!(
+            reconcile["items"][0]["status"] == "ambiguous",
+            "{reconcile}"
+        );
+        Ok(())
+    }
+    #[test]
+    fn acknowledge_releases_an_unreserved_pending_with_a_manifest() -> Result<()> {
+        let mut config = uncommitted_fixture("ack-pending-manifest")?;
+        let store = Store::open(&config, false)?;
+        let (id, size) = published_record(&store, &[])?;
+        add_unreserved_pending(&store, &id, "registry-delete-intent.json")?;
+        ensure!(store.record(&id).is_err(), "Pending did not block reading.");
+        drop(store);
+        assert_acknowledged_flow(&mut config, &id, &["unreserved_pending"], size)
+    }
+    #[test]
+    fn acknowledge_releases_an_unreserved_pending_without_a_manifest() -> Result<()> {
+        let mut config = uncommitted_fixture("ack-pending-bare")?;
+        let store = Store::open(&config, false)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        drop(store.create_record(&id)?);
+        let (_, bytes) = fixture_snapshot(&store, &id)?;
+        drop(store.publish_bytes(&id, SNAPSHOT, &bytes)?);
+        add_unreserved_pending(&store, &id, "registry-manifest.json")?;
+        ensure!(store.unpublished(&id).is_err());
+        drop(store);
+        assert_acknowledged_flow(
+            &mut config,
+            &id,
+            &["unreserved_pending"],
+            bytes.len() as u64,
+        )
+    }
+    // 確認後にmemberを追加・変更すると、元の止まりへ戻り、確認記録と記録の両方を保全する。
+    fn assert_binding_breaks(label: &str, tamper: fn(&Store, &str) -> Result<()>) -> Result<()> {
+        let config = uncommitted_fixture(label)?;
+        let store = Store::open(&config, false)?;
+        let (id, _) = published_record(&store, &[("delete", "intent")])?;
+        drop(store);
+        ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+        let store = Store::open(&config, false)?;
+        ensure!(delete_gate(&store, 4096)?["reserved"] == true);
+        tamper(&store, &id)?;
+        let dir = store.root.join(&id);
+        let before = members(&dir)?;
+        let control = std::fs::read(ack_control(&store, &id))?;
+        let gate = delete_gate(&store, 4096)?;
+        ensure!(
+            gate["reserved"] == false
+                && gate["maintenance"]["warnings"]
+                    .to_string()
+                    .contains("acknowledgement differs; retained"),
+            "Broken binding did not block: {gate}"
+        );
+        ensure!(
+            members(&dir)? == before && std::fs::read(ack_control(&store, &id))? == control,
+            "Broken binding changed the record or the control."
+        );
+        drop(store);
+        let operations = execute(&config, "operations", &json!({}), None)?;
+        ensure!(
+            operations["operations"][0]["lifecycleState"] == "unreadable",
+            "{operations}"
+        );
+        let restore = execute(
+            &config,
+            "registry-restore",
+            &json!({"operationId":id}),
+            None,
+        )?;
+        ensure!(failed(&restore), "{restore}");
+        Ok(())
+    }
+    #[test]
+    fn acknowledgement_breaks_when_a_member_is_added() -> Result<()> {
+        assert_binding_breaks("ack-add", |store, id| {
+            add_unreserved_pending(store, id, "registry-purge-intent.json")
+        })
+    }
+    #[test]
+    fn acknowledgement_breaks_when_a_member_changes() -> Result<()> {
+        assert_binding_breaks("ack-change", |store, id| {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(store.root.join(id).join(SNAPSHOT))?;
+            file.write_all(b" ")?;
+            Ok(())
+        })
+    }
+    #[test]
+    fn acknowledge_refuses_records_that_are_not_blocked_or_cannot_be_read() -> Result<()> {
+        let config = uncommitted_fixture("ack-refuse")?;
+        let store = Store::open(&config, false)?;
+        let (active, _) =
+            published_record(&store, &[("delete", "intent"), ("delete", "complete")])?;
+        let (uncommitted, _) = published_record(&store, &[])?;
+        let (closed, _) =
+            published_record(&store, &[("delete", "intent"), ("delete", "complete")])?;
+        ensure!(purge(&store, &closed, true)?["items"][0]["status"] == "purged");
+        ensure!(storage::exists(
+            &store.root.join(format!("{closed}.terminal.json"))
+        )?);
+        let corrupt = uuid::Uuid::new_v4().simple().to_string();
+        drop(store.create_record(&corrupt)?);
+        let handle = sec::create_private_file(&store.root.join(&corrupt).join(MANIFEST))?;
+        storage::write_handle(handle.raw(), b"{not json")?;
+        drop(handle);
+        let (empty_reservation, _) = published_record(&store, &[("delete", "intent")])?;
+        drop(sec::create_private_file(
+            &store
+                .root
+                .join(&empty_reservation)
+                .join(".registry-publication-registry-delete-complete.json"),
+        )?);
+        let (coexist, _) = published_record(&store, &[("delete", "intent")])?;
+        drop(store);
+        let missing = uuid::Uuid::new_v4().simple().to_string();
+        for id in [
+            &active,
+            &uncommitted,
+            &closed,
+            &corrupt,
+            &empty_reservation,
+            &missing,
+        ] {
+            let result = acknowledge(&config, id, true)?;
+            ensure!(failed(&result), "Not refused ({id}): {result}");
+            ensure!(result["acknowledgement"].is_null());
+        }
+        ensure!(
+            acknowledge(&config, &active, true)?["items"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("not blocked")
+        );
+        let store = Store::open(&config, false)?;
+        for id in [
+            &active,
+            &uncommitted,
+            &closed,
+            &corrupt,
+            &empty_reservation,
+            &missing,
+        ] {
+            ensure!(!storage::exists(&ack_control(&store, id))?);
+        }
+        drop(store);
+        // 確認済みの記録にpendingが共存したら、確認記録を書き換えずに拒否し、止まりを戻す。
+        ensure!(acknowledge(&config, &coexist, true)?["items"][0]["status"] == "acknowledged");
+        let store = Store::open(&config, false)?;
+        let pending = store
+            .root
+            .join(format!("{coexist}.registry-acknowledgement.json.pending"));
+        let handle = sec::create_private_file(&pending)?;
+        storage::write_handle(handle.raw(), b"{}")?;
+        drop(handle);
+        let control = std::fs::read(ack_control(&store, &coexist))?;
+        let result = acknowledge(&config, &coexist, true)?;
+        ensure!(failed(&result), "{result}");
+        ensure!(std::fs::read(ack_control(&store, &coexist))? == control);
+        Ok(())
+    }
+    // 公開の途中で止まったpendingは、単独では止まりを増やさず、再実行で同じ本文として完了する。
+    #[test]
+    fn interrupted_acknowledgement_publication_resumes() -> Result<()> {
+        let config = uncommitted_fixture("ack-resume")?;
+        let store = Store::open(&config, false)?;
+        let (id, size) = published_record(&store, &[("delete", "intent")])?;
+        let blocked = maintain(&store, true, 0, false)?;
+        let expected = acknowledgement::expected_bytes(&store, &id)?;
+        let pending = store
+            .root
+            .join(format!("{id}.registry-acknowledgement.json.pending"));
+        let handle = sec::create_private_file(&pending)?;
+        storage::write_handle(handle.raw(), &expected[..expected.len() / 2])?;
+        drop(handle);
+        let with_pending = maintain(&store, true, 0, false)?;
+        ensure!(
+            with_pending["warnings"] == blocked["warnings"]
+                && with_pending["capacityKnown"] == blocked["capacityKnown"]
+                && with_pending["retainedBytesAfter"] == blocked["retainedBytesAfter"],
+            "Pending changed the block: {blocked} / {with_pending}"
+        );
+        drop(store);
+        let done = acknowledge(&config, &id, true)?;
+        ensure!(
+            done["items"][0]["status"] == "acknowledged",
+            "Resume failed: {done}"
+        );
+        let store = Store::open(&config, false)?;
+        ensure!(
+            !storage::exists(&pending)? && std::fs::read(ack_control(&store, &id))? == expected,
+            "Resumed publication differs."
+        );
+        let gate = delete_gate(&store, 4096)?;
+        ensure!(gate["reserved"] == true && gate["maintenance"]["retainedBytesAfter"] == size);
+        Ok(())
+    }
+    // 旧領域の結果不明の記録は、確認後にmigrateの準備状態を止めず、元の場所に同じ内容で残る。
+    #[test]
+    fn acknowledge_keeps_a_legacy_ambiguous_record_in_place() -> Result<()> {
+        let config = uncommitted_fixture("ack-legacy")?;
+        let store = Store::open(&config, false)?;
+        let (id, _) = published_record(&store, &[("delete", "intent")])?;
+        let legacy = std::path::Path::new(&config.data.backup_directory).join(&id);
+        std::fs::rename(store.root.join(&id), &legacy)?;
+        drop(store);
+        let before = members(&legacy)?;
+        let first = execute(&config, "migrate", &json!({"apply":true}), None)?;
+        ensure!(
+            first["registryReady"] == false
+                && first["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["operationId"] == id.as_str() && o["status"] == "retained"),
+            "Legacy ambiguous record did not stop readiness: {first}"
+        );
+        let done = acknowledge(&config, &id, true)?;
+        ensure!(
+            done["items"][0]["status"] == "acknowledged"
+                && done["acknowledgement"]["location"] == "legacy"
+                && done["warnings"].to_string().contains("migrate --apply"),
+            "Legacy acknowledge failed: {done}"
+        );
+        let second = execute(&config, "migrate", &json!({"apply":true}), None)?;
+        ensure!(
+            second["registryReady"] == true
+                && second["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["operationId"] == id.as_str() && o["status"] == "acknowledged"),
+            "Acknowledged legacy record still stops readiness: {second}"
+        );
+        ensure!(members(&legacy)? == before, "Legacy record changed.");
+        // 旧領域の確認済み記録は、移動を要するrestoreに進めない。
+        let restore = execute(
+            &config,
+            "registry-restore",
+            &json!({"operationId":id}),
+            None,
+        );
+        ensure!(
+            restore
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains("acknowledged")),
+            "Legacy restore was not refused: {restore:?}"
+        );
+        Ok(())
+    }
+
+    // 指定receiptの公開を、所有予約を永続化した直後（本文を書く前）で止める。
+    // 予約のある本文0バイトのpendingが残り、正式receiptは作られない。
+    fn stop_receipt_at_reservation(
+        store: &Store,
+        id: &str,
+        action: &str,
+        phase: &str,
+    ) -> Result<()> {
+        use std::sync::Arc;
+        let _serial = CHECKPOINT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let name = storage::receipt_name(action, phase);
+        let manifest = std::fs::read(store.root.join(id).join(MANIFEST))?;
+        let receipt = model::Receipt {
+            schema: 5,
+            operation_id: id.into(),
+            manifest_sha256: model::hash(&manifest),
+            action: action.into(),
+            phase: phase.into(),
+            created_utc: storage::now(),
+        };
+        let target = format!("{name}.owner.durable");
+        let operation = id.to_string();
+        super::verification_set_checkpoint(Some(Arc::new(move |event, phase, id| {
+            if event == "RegistryPublicationCheckpoint" && phase == target && id == operation {
+                panic!("Publication stopped at the reservation");
+            }
+        })));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.publish(id, &name, &receipt).map(drop)
+        }));
+        super::verification_set_checkpoint(None);
+        ensure!(stopped.is_err(), "The publication was not stopped.");
+        let dir = store.root.join(id);
+        ensure!(
+            storage::exists(&dir.join(storage::owner_name(&name)))?
+                && std::fs::metadata(dir.join(storage::pending_name(&name)))?.len() == 0
+                && !storage::exists(&dir.join(&name))?,
+            "The stopped state is not a reserved empty pending."
+        );
+        Ok(())
+    }
+    // 正式receiptを公開する（記録の止まりを解消する）。
+    fn publish_receipt(store: &Store, id: &str, action: &str, phase: &str) -> Result<()> {
+        let manifest = std::fs::read(store.root.join(id).join(MANIFEST))?;
+        let receipt = model::Receipt {
+            schema: 5,
+            operation_id: id.into(),
+            manifest_sha256: model::hash(&manifest),
+            action: action.into(),
+            phase: phase.into(),
+            created_utc: storage::now(),
+        };
+        drop(store.publish(id, &storage::receipt_name(action, phase), &receipt)?);
+        Ok(())
+    }
+    // 公開中に止まった「予約あり・本文0バイトのpending」を持つ結果不明の記録も、確認できる。
+    #[test]
+    fn acknowledge_releases_a_reserved_empty_pending_of_a_stopped_publication() -> Result<()> {
+        for (label, receipts, stop) in [
+            (
+                "ack-reserved-delete-complete",
+                &[("delete", "intent")][..],
+                ("delete", "complete"),
+            ),
+            (
+                "ack-reserved-restore-complete",
+                &[
+                    ("delete", "intent"),
+                    ("delete", "complete"),
+                    ("restore", "intent"),
+                ][..],
+                ("restore", "complete"),
+            ),
+        ] {
+            let mut config = uncommitted_fixture(label)?;
+            let store = Store::open(&config, false)?;
+            let (id, size) = published_record(&store, receipts)?;
+            stop_receipt_at_reservation(&store, &id, stop.0, stop.1)?;
+            drop(store);
+            assert_acknowledged_flow(&mut config, &id, &["ambiguous"], size)
+                .with_context(|| label.to_string())?;
+        }
+        Ok(())
+    }
+    // 確認記録を壊れた本文に置き換える（所有者だけが読める通常のメタデータとして作る）。
+    fn corrupt_control(store: &Store, id: &str) -> Result<()> {
+        let path = ack_control(store, id);
+        storage::remove(&path)?;
+        let handle = sec::create_private_file(&path)?;
+        storage::write_handle(handle.raw(), b"{not json")?;
+        Ok(())
+    }
+    // 旧領域の確認済み記録も、通常の場所と同じく束縛を照合する。崩れたら、migrateが準備済みで
+    // 旧領域を走査しない経路でも、次の削除前のscanで拒否される。
+    #[test]
+    fn legacy_acknowledgement_is_matched_in_scan_and_listed() -> Result<()> {
+        let config = uncommitted_fixture("ack-legacy-scan")?;
+        let store = Store::open(&config, false)?;
+        let (id, size) = published_record(&store, &[("delete", "intent")])?;
+        let legacy = std::path::Path::new(&config.data.backup_directory).join(&id);
+        std::fs::rename(store.root.join(&id), &legacy)?;
+        drop(store);
+        ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+        let ready = execute(&config, "migrate", &json!({"apply":true}), None)?;
+        ensure!(ready["registryReady"] == true, "{ready}");
+        {
+            let store = Store::open(&config, false)?;
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == true
+                    && gate["maintenance"]["retainedBytesAfter"] == size
+                    && gate["maintenance"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
+                "Matched legacy acknowledgement was not counted: {gate}"
+            );
+        }
+        let operations = execute(&config, "operations", &json!({}), None)?;
+        let listed = operations["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["operationId"] == id.as_str())
+            .context("Legacy operation was not listed")?;
+        ensure!(
+            listed["lifecycleState"] == "acknowledged"
+                && listed["acknowledgedReasons"] == json!(["ambiguous"]),
+            "Unexpected operations: {operations}"
+        );
+        // 旧領域の記録を変えると、ifNeededで旧領域を走査しなくても、次の削除が拒否される。
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(legacy.join(SNAPSHOT))?;
+            file.write_all(b" ")?;
+        }
+        let again = execute(
+            &config,
+            "migrate",
+            &json!({"apply":true,"ifNeeded":true}),
+            None,
+        )?;
+        ensure!(again["registryReady"] == true, "{again}");
+        let store = Store::open(&config, false)?;
+        let gate = delete_gate(&store, 4096)?;
+        ensure!(
+            gate["reserved"] == false
+                && gate["maintenance"]["warnings"]
+                    .to_string()
+                    .contains("acknowledgement differs; retained"),
+            "Broken legacy acknowledgement did not block: {gate}"
+        );
+        drop(store);
+        let operations = execute(&config, "operations", &json!({}), None)?;
+        ensure!(
+            operations["operations"][0]["lifecycleState"] == "unreadable",
+            "{operations}"
+        );
+        Ok(())
+    }
+    // 止まったまま束縛が崩れたら、確認をもう一度行って束縛し直せる。dry-runは書かない。
+    #[test]
+    fn reacknowledge_rebinds_a_still_stopped_record() -> Result<()> {
+        for corrupt in [false, true] {
+            let config = uncommitted_fixture(if corrupt {
+                "ack-rebind-corrupt"
+            } else {
+                "ack-rebind"
+            })?;
+            let store = Store::open(&config, false)?;
+            let (id, size) = published_record(&store, &[("delete", "intent")])?;
+            drop(store);
+            ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+            let store = Store::open(&config, false)?;
+            if corrupt {
+                corrupt_control(&store, &id)?;
+            } else {
+                add_unreserved_pending(&store, &id, "registry-purge-intent.json")?;
+            }
+            ensure!(delete_gate(&store, 4096)?["reserved"] == false);
+            let before = members(&store.root.join(&id))?;
+            let control = std::fs::read(ack_control(&store, &id))?;
+            drop(store);
+            let dry = acknowledge(&config, &id, false)?;
+            ensure!(
+                dry["items"][0]["status"] == "would_reacknowledge"
+                    && dry["acknowledgement"]["previousMismatch"].is_string(),
+                "Unexpected dry-run: {dry}"
+            );
+            let store = Store::open(&config, false)?;
+            ensure!(
+                std::fs::read(ack_control(&store, &id))? == control
+                    && members(&store.root.join(&id))? == before,
+                "Dry-run wrote."
+            );
+            drop(store);
+            let done = acknowledge(&config, &id, true)?;
+            ensure!(
+                done["items"][0]["status"] == "reacknowledged",
+                "Rebind failed: {done}"
+            );
+            let store = Store::open(&config, false)?;
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == true
+                    && gate["maintenance"]["retainedBytesAfter"] == size
+                    && members(&store.root.join(&id))? == before,
+                "Rebound record did not release deletion: {gate}"
+            );
+            drop(store);
+            ensure!(
+                acknowledge(&config, &id, true)?["items"][0]["status"] == "already_acknowledged"
+            );
+            let restore = execute(
+                &config,
+                "registry-restore",
+                &json!({"operationId":id}),
+                None,
+            )?;
+            ensure!(failed(&restore), "Restore was not refused: {restore}");
+        }
+        Ok(())
+    }
+    // 確定へ戻った記録の確認記録は取り除かれ、restore・purgeの拒否が通常の判定へ戻る。
+    // restoreは実registryへ書き得るため、確認記録による拒否が消えたことをpurgeで確かめる。
+    #[test]
+    fn reacknowledge_retires_the_acknowledgement_of_a_settled_record() -> Result<()> {
+        for corrupt in [false, true] {
+            let config = uncommitted_fixture(if corrupt {
+                "ack-retire-corrupt"
+            } else {
+                "ack-retire"
+            })?;
+            let store = Store::open(&config, false)?;
+            let (id, size) = published_record(&store, &[("delete", "intent")])?;
+            drop(store);
+            ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+            let store = Store::open(&config, false)?;
+            publish_receipt(&store, &id, "delete", "complete")?;
+            if corrupt {
+                corrupt_control(&store, &id)?;
+            }
+            ensure!(delete_gate(&store, 4096)?["reserved"] == false);
+            let before = members(&store.root.join(&id))?;
+            drop(store);
+            let dry = acknowledge(&config, &id, false)?;
+            ensure!(
+                dry["items"][0]["status"] == "would_retire_acknowledgement"
+                    && dry["acknowledgement"]["previousMismatch"].is_string(),
+                "Unexpected dry-run: {dry}"
+            );
+            let store = Store::open(&config, false)?;
+            ensure!(
+                storage::exists(&ack_control(&store, &id))?,
+                "Dry-run removed it."
+            );
+            drop(store);
+            let done = acknowledge(&config, &id, true)?;
+            ensure!(
+                done["items"][0]["status"] == "acknowledgement_retired",
+                "Retirement failed: {done}"
+            );
+            let store = Store::open(&config, false)?;
+            ensure!(
+                !storage::exists(&ack_control(&store, &id))?
+                    && members(&store.root.join(&id))? == before,
+                "Retirement changed more than the control."
+            );
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == true && gate["maintenance"]["retainedBytesAfter"] == size,
+                "Retired record still blocks: {gate}"
+            );
+            drop(store);
+            let purge = execute(&config, "purge", &json!({"operationId":id}), None)?;
+            ensure!(
+                purge["items"][0]["status"] == "would_purge",
+                "Purge is still refused: {purge}"
+            );
+            // 確認記録がもうないので、再実行は取り除く対象のない「止まっていない記録」として拒否する。
+            let again = acknowledge(&config, &id, true)?;
+            ensure!(failed(&again), "{again}");
+        }
+        Ok(())
+    }
+    // 記録ディレクトリが外から消えた後の確認記録は、通常の場所・旧領域とも削除を止めて警告し、
+    // 再実行で確認記録だけを取り除けば次の削除が通る（守る記録がないため安全）。
+    #[test]
+    fn acknowledgement_of_a_vanished_record_blocks_and_can_be_retired() -> Result<()> {
+        for legacy in [false, true] {
+            let config = uncommitted_fixture(if legacy {
+                "ack-vanished-legacy"
+            } else {
+                "ack-vanished"
+            })?;
+            let store = Store::open(&config, false)?;
+            let (id, _) = published_record(&store, &[("delete", "intent")])?;
+            let moved = std::path::Path::new(&config.data.backup_directory).join("vanished");
+            let dir = if legacy {
+                let legacy_dir = std::path::Path::new(&config.data.backup_directory).join(&id);
+                std::fs::rename(store.root.join(&id), &legacy_dir)?;
+                legacy_dir
+            } else {
+                store.root.join(&id)
+            };
+            drop(store);
+            ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+            // 外から記録ディレクトリを消す（テストでは退避して以後参照しない）。
+            std::fs::rename(&dir, &moved)?;
+            let store = Store::open(&config, false)?;
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == false
+                    && gate["maintenance"]["warnings"]
+                        .to_string()
+                        .contains("acknowledgement differs; retained"),
+                "Vanished record did not block with a warning: {gate}"
+            );
+            ensure!(storage::exists(&ack_control(&store, &id))?);
+            drop(store);
+            let dry = acknowledge(&config, &id, false)?;
+            ensure!(
+                dry["items"][0]["status"] == "would_retire_acknowledgement",
+                "Unexpected dry-run: {dry}"
+            );
+            let store = Store::open(&config, false)?;
+            ensure!(
+                storage::exists(&ack_control(&store, &id))?,
+                "Dry-run removed it."
+            );
+            drop(store);
+            let done = acknowledge(&config, &id, true)?;
+            ensure!(
+                done["items"][0]["status"] == "acknowledgement_retired",
+                "Retirement failed: {done}"
+            );
+            let store = Store::open(&config, false)?;
+            ensure!(!storage::exists(&ack_control(&store, &id))?);
+            let gate = delete_gate(&store, 4096)?;
+            ensure!(
+                gate["reserved"] == true
+                    && gate["maintenance"]["warnings"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
+                "Deletion is still blocked: {gate}"
+            );
+            drop(store);
+            // 確認記録も記録もなければ、従来どおり見つからないとして拒否する。
+            let again = acknowledge(&config, &id, true)?;
+            ensure!(
+                failed(&again)
+                    && again["items"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("was not found"),
+                "{again}"
+            );
+        }
+        Ok(())
+    }
+    // 旧領域の確認済みの記録は、親のbackupDirectoryが一時的に見えないとき「記録がない」と誤判定して
+    // 確認記録を取り除いてはならない。判定できないものとして拒否し、見えるようになれば止まりに戻る。
+    // Store::openの後で親が見えなくなる競合は、開いた親を退避できないため、見えない親を直接指定して再現する。
+    #[test]
+    fn acknowledgement_is_kept_while_the_legacy_base_is_not_visible() -> Result<()> {
+        let config = uncommitted_fixture("ack-base-hidden")?;
+        let store = Store::open(&config, false)?;
+        let (id, _) = published_record(&store, &[("delete", "intent")])?;
+        let base = std::path::PathBuf::from(&config.data.backup_directory);
+        std::fs::rename(store.root.join(&id), base.join(&id))?;
+        drop(store);
+        ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+        let store = Store::open(&config, false)?;
+        let control = ack_control(&store, &id);
+        let before = std::fs::read(&control)?;
+        let gate_before = delete_gate(&store, 4096)?;
+        ensure!(gate_before["reserved"] == true, "{gate_before}");
+        let hidden = base.with_file_name("registry-ack-base-hidden-away");
+        for apply in [false, true] {
+            let outcome = acknowledgement::execute_at(&store, &id, apply, &hidden)?;
+            ensure!(
+                failed(&outcome)
+                    && outcome["items"][0]["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("cannot be determined"),
+                "Hidden base was not refused: {outcome}"
+            );
+            ensure!(
+                std::fs::read(&control)? == before,
+                "The acknowledgement changed."
+            );
+        }
+        // 親が見えるようになれば、確認記録は取り除かれず、削除の判定も元のままである。
+        let back = acknowledgement::execute_at(&store, &id, true, &base)?;
+        ensure!(
+            back["items"][0]["status"] == "already_acknowledged"
+                && delete_gate(&store, 4096)? == gate_before,
+            "The acknowledgement did not protect the record again: {back}"
+        );
+        Ok(())
+    }
+    // 読めない記録（止まっていない理由が読み取れない）は、確認記録を取り除かずに拒否する。
+    #[test]
+    fn reacknowledge_refuses_an_unreadable_record_and_keeps_the_control() -> Result<()> {
+        let config = uncommitted_fixture("ack-retire-unreadable")?;
+        let store = Store::open(&config, false)?;
+        let (id, _) = published_record(&store, &[("delete", "intent")])?;
+        drop(store);
+        ensure!(acknowledge(&config, &id, true)?["items"][0]["status"] == "acknowledged");
+        let store = Store::open(&config, false)?;
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.root.join(&id).join(MANIFEST))?;
+        file.write_all(b" ")?;
+        drop(file);
+        let control = std::fs::read(ack_control(&store, &id))?;
+        drop(store);
+        for apply in [false, true] {
+            let result = acknowledge(&config, &id, apply)?;
+            ensure!(
+                failed(&result),
+                "Unreadable record was not refused: {result}"
+            );
+        }
+        let store = Store::open(&config, false)?;
+        ensure!(std::fs::read(ack_control(&store, &id))? == control);
         Ok(())
     }
 }
