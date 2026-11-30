@@ -56,6 +56,9 @@ try {
             & $cargo test --locked --lib
         } else {
             & $cargo test --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo test ($Mode) failed: $LASTEXITCODE" }
+            # default-members が本体だけのため、Windows 専用の検証 fixture（tools/prunlet-fixtures）のテストは別に流す。
+            & $cargo test --locked -p prunlet-fixtures
         }
         if ($LASTEXITCODE -ne 0) { throw "cargo test ($Mode) failed: $LASTEXITCODE" }
     } finally { Pop-Location }

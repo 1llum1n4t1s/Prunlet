@@ -4,7 +4,9 @@ on:
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_run:
-    workflows: ["Dependency validation"]
+    # check_run は github-actions の check を除外するため、PR で動く Prunlet tests が後に完了した場合も
+    # ここで再判定する（Dependency validation の成功は下の REQUIRED_WORKFLOWS で別に必須とする）。
+    workflows: ["Dependency validation", "Prunlet tests"]
     types: [completed]
   check_run:
     types: [completed]

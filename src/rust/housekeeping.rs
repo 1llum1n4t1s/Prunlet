@@ -1008,11 +1008,9 @@ mod tests {
             backups.join(format!("install-{}", guid())),
             backups.join("integration-20261101-010101"),
         ];
-        let made: Vec<bool> = linked.iter().map(|l| junction(l)).collect();
-        if made.iter().any(|m| !m) {
-            eprintln!("junction creation unavailable; skipped");
-            let _ = fs::remove_dir_all(&base);
-            return;
+        // 前提の junction を作れなければ、未実行を合格に数えず失敗させる。
+        for l in &linked {
+            assert!(junction(l), "junction creation failed: {}", l.display());
         }
         let generations = r.install_root.join(LEGACY_GENERATIONS_DIR);
         assert!(junction(&generations));
