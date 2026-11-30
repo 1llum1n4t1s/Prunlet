@@ -15,7 +15,7 @@ param(
     [string]$SettingsBackupDirectory,
     [switch]$PrepareStartupUpdate,
     [switch]$UpdateManagedInstallation,
-    [ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCommitSha
+    [ValidatePattern('\A[0-9a-f]{40}\z')][string]$ExpectedCommitSha
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -122,6 +122,10 @@ try {
   "Product files and recovery backup must be separate.": "製品ファイルと復元データの保存先は別にしてください。",
   "Another Prunlet installation is already running for this directory.": "このディレクトリには別の Prunlet の導入がすでに実行中です。",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Prunlet の更新が進行中です（phase: {phase}）。何も導入していません。更新が終わってから、もう一度導入してください。",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "Prunlet の更新状態ファイル {path} を使えません（product: {product}、schema: {schema}、phase: {phase}）。更新は自力では完了できないため、何も導入していません。product が Prunlet で schema が 1 でない場合は、新しい版の Prunlet が書いた可能性があるため、ファイルを移動せずに最新のインストーラーで導入してください。それ以外は手で退避します。(1) Prunlet の更新・更新タスク・MCP サーバー・インストーラーが動いていないことを確かめる。(2) 更新状態ファイルと下記の項目を、導入先の外のフォルダーへ移動する（削除しない）。状態ファイルのない更新 stage が残ると、以後の更新がすべて止まるためです。(3) もう一度インストーラーを実行する。状態ファイルと一緒に移動する項目:{items}",
+  "(none exist)": "（ありません）",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Prunlet の更新状態ファイル {path} は、リンクかフォルダーであるか、複数のハードリンクまたは代替データストリームを持つため、このインストーラーでは安全に扱えません。何も導入していません。ご自身で確認してから、もう一度導入してください。",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "Prunlet の更新状態ファイル {path} を読めませんでした（{error}）。ロックまたは権限で止められている可能性があるため、使えない状態とは扱っていません。何も導入していません。使用中のプログラムを閉じるか権限を直してから、もう一度導入してください。",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "最新の release の commit が ExpectedCommitSha と異なります。何も導入していません。",
   "Downloaded package differs from the published release asset; nothing was installed.": "ダウンロードした配布物が公開された release の asset と異なります。何も導入していません。",
   "Prunlet rejected the initial configuration.": "Prunlet が初期設定を拒否しました。",
@@ -201,6 +205,10 @@ try {
   "Product files and recovery backup must be separate.": "产品文件和恢复数据的备份位置必须分开。",
   "Another Prunlet installation is already running for this directory.": "此目录已有另一个 Prunlet 安装正在运行。",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Prunlet 更新正在进行中（phase：{phase}）；未安装任何内容。请等待更新完成后再安装。",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "无法使用 Prunlet 更新状态文件 {path}（product：{product}，schema：{schema}，phase：{phase}），更新无法自行完成；未安装任何内容。若 product 为 Prunlet 且 schema 不是 1，可能是更新版本的 Prunlet 写入的，请不要移动该文件，而是使用最新的安装程序安装。否则请手动转移：(1) 确认没有 Prunlet 更新、更新任务、MCP 服务器或安装程序在运行；(2) 将更新状态文件和下列项目移到安装目录之外的文件夹（移动，不要删除），因为缺少状态文件而残留的更新 stage 会使之后的所有更新停止；(3) 重新运行安装程序。需要与状态文件一起移动的项目：{items}",
+  "(none exist)": "（无）",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Prunlet 更新状态文件 {path} 是链接或文件夹，或有多个硬链接或备用数据流，因此本安装程序无法安全处理；未安装任何内容。请自行检查后再重新安装。",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "无法读取 Prunlet 更新状态文件 {path}（{error}）；可能被锁定或受权限限制，因此未视为不可用。未安装任何内容。请关闭占用它的程序或修复权限后再重新安装。",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "最新 release 的 commit 与 ExpectedCommitSha 不同；未安装任何内容。",
   "Downloaded package differs from the published release asset; nothing was installed.": "下载的软件包与已发布的 release asset 不一致；未安装任何内容。",
   "Prunlet rejected the initial configuration.": "Prunlet 拒绝了初始配置。",
@@ -280,6 +288,10 @@ try {
   "Product files and recovery backup must be separate.": "產品檔案和復原資料的備份位置必須分開。",
   "Another Prunlet installation is already running for this directory.": "此目錄已有另一個 Prunlet 安裝正在執行。",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Prunlet 更新正在進行中（phase：{phase}）；未安裝任何內容。請等待更新完成後再安裝。",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "無法使用 Prunlet 更新狀態檔 {path}（product：{product}，schema：{schema}，phase：{phase}），更新無法自行完成；未安裝任何內容。若 product 為 Prunlet 且 schema 不是 1，可能是較新版本的 Prunlet 寫入的，請不要移動該檔案，而是使用最新的安裝程式安裝。否則請手動移走：(1) 確認沒有 Prunlet 更新、更新工作、MCP 伺服器或安裝程式在執行；(2) 將更新狀態檔和下列項目移到安裝目錄之外的資料夾（移動，不要刪除），因為缺少狀態檔而殘留的更新 stage 會使之後的所有更新停止；(3) 重新執行安裝程式。需要與狀態檔一起移動的項目：{items}",
+  "(none exist)": "（無）",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Prunlet 更新狀態檔 {path} 是連結或資料夾，或有多個硬連結或替代資料流，因此本安裝程式無法安全處理；未安裝任何內容。請自行檢查後再重新安裝。",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "無法讀取 Prunlet 更新狀態檔 {path}（{error}）；可能被鎖定或受權限限制，因此未視為不可用。未安裝任何內容。請關閉佔用它的程式或修正權限後再重新安裝。",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "最新 release 的 commit 與 ExpectedCommitSha 不同；未安裝任何內容。",
   "Downloaded package differs from the published release asset; nothing was installed.": "下載的套件與已發布的 release asset 不一致；未安裝任何內容。",
   "Prunlet rejected the initial configuration.": "Prunlet 拒絕了初始設定。",
@@ -359,6 +371,10 @@ try {
   "Product files and recovery backup must be separate.": "제품 파일과 복구 데이터 백업 위치는 분리되어야 합니다.",
   "Another Prunlet installation is already running for this directory.": "이 디렉터리에 대해 다른 Prunlet 설치가 이미 실행 중입니다.",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Prunlet 업데이트가 진행 중입니다(phase: {phase}). 아무것도 설치하지 않았습니다. 업데이트가 끝난 후 다시 설치하십시오.",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "Prunlet 업데이트 상태 파일 {path}을(를) 사용할 수 없어(product: {product}, schema: {schema}, phase: {phase}) 업데이트가 스스로 완료될 수 없습니다. 아무것도 설치하지 않았습니다. product가 Prunlet이고 schema가 1이 아니면 더 새로운 Prunlet이 쓴 파일일 수 있으므로, 파일을 옮기지 말고 최신 설치 프로그램으로 설치하십시오. 그렇지 않으면 직접 옮깁니다. (1) Prunlet 업데이트, 업데이트 작업, MCP 서버, 설치 프로그램이 실행 중이 아닌지 확인합니다. (2) 업데이트 상태 파일과 아래 항목을 설치 폴더 밖의 폴더로 이동합니다(삭제하지 않음). 상태 파일 없이 남은 업데이트 stage는 이후의 모든 업데이트를 멈추게 하기 때문입니다. (3) 설치 프로그램을 다시 실행합니다. 상태 파일과 함께 옮길 항목:{items}",
+  "(none exist)": "(없음)",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Prunlet 업데이트 상태 파일 {path}은(는) 링크나 폴더이거나 여러 하드 링크 또는 대체 데이터 스트림을 가지고 있어 이 설치 프로그램이 안전하게 처리할 수 없습니다. 아무것도 설치하지 않았습니다. 직접 확인한 후 다시 설치하십시오.",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "Prunlet 업데이트 상태 파일 {path}을(를) 읽을 수 없습니다({error}). 잠겼거나 권한 때문에 막혔을 수 있어 사용할 수 없는 상태로 취급하지 않았습니다. 아무것도 설치하지 않았습니다. 사용 중인 프로그램을 닫거나 권한을 고친 후 다시 설치하십시오.",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "최신 release commit이 ExpectedCommitSha와 다릅니다. 아무것도 설치하지 않았습니다.",
   "Downloaded package differs from the published release asset; nothing was installed.": "다운로드한 패키지가 게시된 release asset과 다릅니다. 아무것도 설치하지 않았습니다.",
   "Prunlet rejected the initial configuration.": "Prunlet이 초기 구성을 거부했습니다.",
@@ -438,6 +454,10 @@ try {
   "Product files and recovery backup must be separate.": "Los archivos del producto y la copia de seguridad de recuperación deben estar separados.",
   "Another Prunlet installation is already running for this directory.": "Ya hay otra instalación de Prunlet en ejecución para este directorio.",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Hay una actualización de Prunlet en curso (phase: {phase}); no se instaló nada. Deje que termine la actualización y vuelva a instalar.",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "No se puede usar el archivo de estado de actualización de Prunlet {path} (product: {product}, schema: {schema}, phase: {phase}), por lo que la actualización no puede terminar por sí sola; no se instaló nada. Si el product es Prunlet y el schema no es 1, es posible que lo haya escrito una versión más reciente de Prunlet; en ese caso, instale con el instalador más reciente en lugar de mover el archivo. En caso contrario, muévalo a mano: (1) compruebe que no se esté ejecutando ninguna actualización de Prunlet, tarea de actualización, servidor MCP ni instalador; (2) mueva el archivo de estado y los elementos siguientes a una carpeta fuera del directorio de instalación (muévalos, no los elimine), porque un stage de actualización que queda sin su archivo de estado detiene todas las actualizaciones posteriores; (3) vuelva a ejecutar el instalador. Elementos que se deben mover junto con el archivo de estado:{items}",
+  "(none exist)": "(ninguno)",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "El archivo de estado de actualización de Prunlet {path} es un vínculo o una carpeta, o tiene varios vínculos físicos o flujos de datos alternativos, por lo que este instalador no puede tratarlo de forma segura; no se instaló nada. Revíselo usted mismo y vuelva a instalar.",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "No se pudo leer el archivo de estado de actualización de Prunlet {path} ({error}); puede estar bloqueado o impedido por permisos, por lo que no se trató como inutilizable. No se instaló nada. Cierre los programas que lo usan o corrija sus permisos y vuelva a instalar.",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "El commit de la release más reciente difiere de ExpectedCommitSha; no se instaló nada.",
   "Downloaded package differs from the published release asset; nothing was installed.": "El paquete descargado difiere del asset de la release publicada; no se instaló nada.",
   "Prunlet rejected the initial configuration.": "Prunlet rechazó la configuración inicial.",
@@ -517,6 +537,10 @@ try {
   "Product files and recovery backup must be separate.": "Les fichiers du produit et la sauvegarde de récupération doivent être séparés.",
   "Another Prunlet installation is already running for this directory.": "Une autre installation de Prunlet est déjà en cours pour ce répertoire.",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Une mise à jour de Prunlet est en cours (phase : {phase}) ; rien n'a été installé. Laissez la mise à jour se terminer, puis réinstallez.",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "Le fichier d'état de mise à jour de Prunlet {path} est inutilisable (product : {product}, schema : {schema}, phase : {phase}), la mise à jour ne peut donc pas se terminer seule ; rien n'a été installé. Si le product est Prunlet et que le schema n'est pas 1, une version plus récente de Prunlet l'a peut-être écrit : installez alors avec l'installateur le plus récent au lieu de déplacer le fichier. Sinon, déplacez-le à la main : (1) vérifiez qu'aucune mise à jour de Prunlet, tâche de mise à jour, serveur MCP ou installateur n'est en cours ; (2) déplacez le fichier d'état et les éléments ci-dessous vers un dossier extérieur au dossier d'installation (déplacez-les, ne les supprimez pas), car un stage de mise à jour resté sans son fichier d'état bloque toutes les mises à jour suivantes ; (3) relancez l'installateur. Éléments à déplacer avec le fichier d'état :{items}",
+  "(none exist)": "(aucun)",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Le fichier d'état de mise à jour de Prunlet {path} est un lien ou un dossier, ou possède plusieurs liens physiques ou flux de données alternatifs ; cet installateur ne peut donc pas le traiter en toute sécurité ; rien n'a été installé. Examinez-le vous-même, puis réinstallez.",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "Le fichier d'état de mise à jour de Prunlet {path} n'a pas pu être lu ({error}) ; il est peut-être verrouillé ou bloqué par les autorisations, il n'a donc pas été considéré comme inutilisable. Rien n'a été installé. Fermez les programmes qui l'utilisent ou corrigez ses autorisations, puis réinstallez.",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "Le commit de la dernière release diffère d'ExpectedCommitSha ; rien n'a été installé.",
   "Downloaded package differs from the published release asset; nothing was installed.": "Le paquet téléchargé diffère de l'asset de la release publiée ; rien n'a été installé.",
   "Prunlet rejected the initial configuration.": "Prunlet a refusé la configuration initiale.",
@@ -596,6 +620,10 @@ try {
   "Product files and recovery backup must be separate.": "Produktdateien und Wiederherstellungssicherung müssen getrennt sein.",
   "Another Prunlet installation is already running for this directory.": "Für dieses Verzeichnis läuft bereits eine andere Prunlet-Installation.",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Eine Prunlet-Aktualisierung läuft (phase: {phase}); es wurde nichts installiert. Lassen Sie die Aktualisierung abschließen und installieren Sie dann erneut.",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "Die Aktualisierungsstatusdatei von Prunlet {path} ist nicht verwendbar (product: {product}, schema: {schema}, phase: {phase}), daher kann die Aktualisierung nicht von selbst abgeschlossen werden; es wurde nichts installiert. Ist das product Prunlet und das schema nicht 1, hat möglicherweise eine neuere Prunlet-Version die Datei geschrieben; installieren Sie dann mit dem neuesten Installationsprogramm, statt die Datei zu verschieben. Andernfalls verschieben Sie sie von Hand: (1) Prüfen Sie, dass keine Prunlet-Aktualisierung, Aktualisierungsaufgabe, kein MCP-Server und kein Installationsprogramm läuft; (2) verschieben Sie die Statusdatei und die unten aufgeführten Elemente in einen Ordner außerhalb des Installationsverzeichnisses (verschieben, nicht löschen), weil ein Aktualisierungs-Stage ohne seine Statusdatei alle späteren Aktualisierungen anhält; (3) führen Sie das Installationsprogramm erneut aus. Mit der Statusdatei zu verschiebende Elemente:{items}",
+  "(none exist)": "(keine)",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "Die Aktualisierungsstatusdatei von Prunlet {path} ist ein Link oder Ordner oder hat mehrere Hardlinks oder alternative Datenströme und kann daher von diesem Installationsprogramm nicht sicher behandelt werden; es wurde nichts installiert. Prüfen Sie sie selbst und installieren Sie dann erneut.",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "Die Aktualisierungsstatusdatei von Prunlet {path} konnte nicht gelesen werden ({error}); sie ist möglicherweise gesperrt oder durch Berechtigungen blockiert und wurde daher nicht als unbrauchbar behandelt. Es wurde nichts installiert. Schließen Sie Programme, die sie verwenden, oder korrigieren Sie die Berechtigungen, und installieren Sie dann erneut.",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "Der Commit des neuesten Release weicht von ExpectedCommitSha ab; es wurde nichts installiert.",
   "Downloaded package differs from the published release asset; nothing was installed.": "Das heruntergeladene Paket weicht vom Asset des veröffentlichten Release ab; es wurde nichts installiert.",
   "Prunlet rejected the initial configuration.": "Prunlet hat die Erstkonfiguration abgelehnt.",
@@ -675,6 +703,10 @@ try {
   "Product files and recovery backup must be separate.": "Os arquivos do produto e o backup de recuperação devem ficar separados.",
   "Another Prunlet installation is already running for this directory.": "Outra instalação do Prunlet já está em execução para este diretório.",
   "A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.": "Uma atualização do Prunlet está em andamento (phase: {phase}); nada foi instalado. Deixe a atualização terminar e instale novamente.",
+  "The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}": "O arquivo de estado de atualização do Prunlet {path} não pode ser usado (product: {product}, schema: {schema}, phase: {phase}), então a atualização não consegue terminar sozinha; nada foi instalado. Se o product for Prunlet e o schema não for 1, uma versão mais nova do Prunlet pode tê-lo gravado; nesse caso, instale com o instalador mais recente em vez de mover o arquivo. Caso contrário, mova-o manualmente: (1) confirme que nenhuma atualização do Prunlet, tarefa de atualização, servidor MCP ou instalador está em execução; (2) mova o arquivo de estado e os itens abaixo para uma pasta fora do diretório de instalação (mova, não exclua), pois um stage de atualização que fica sem o arquivo de estado interrompe todas as atualizações seguintes; (3) execute o instalador novamente. Itens a mover junto com o arquivo de estado:{items}",
+  "(none exist)": "(nenhum)",
+  "The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.": "O arquivo de estado de atualização do Prunlet {path} é um link ou pasta, ou tem vários links físicos ou fluxos de dados alternativos, por isso este instalador não consegue tratá-lo com segurança; nada foi instalado. Verifique-o você mesmo e instale novamente.",
+  "The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.": "Não foi possível ler o arquivo de estado de atualização do Prunlet {path} ({error}); ele pode estar bloqueado ou impedido por permissões, por isso não foi tratado como inutilizável. Nada foi instalado. Feche os programas que o usam ou corrija suas permissões e instale novamente.",
   "The latest release commit differs from ExpectedCommitSha; nothing was installed.": "O commit da release mais recente difere de ExpectedCommitSha; nada foi instalado.",
   "Downloaded package differs from the published release asset; nothing was installed.": "O pacote baixado difere do asset da release publicada; nada foi instalado.",
   "Prunlet rejected the initial configuration.": "O Prunlet rejeitou a configuração inicial.",
@@ -938,6 +970,163 @@ function Assert-ExternalPath([string]$Path, [string]$Name) {
     }
     return $full
 }
+# ---- 更新状態ファイルの分類 ----
+# CLI の起動gate（src/rust/update/gate.rs が呼ぶ coordinator の read_state と state.rs の UpdateState::parse）の拒否条件に合わせる。
+# インストーラーは更新状態とstageを一切変更しない（docs/design/install-boundary.md）。分類は停止・待機・通過の判定と、
+# 停止時の案内（手で退避する手順）に使う。
+# kind: idle（通過）/ in-progress（切替・移行・後片付けの途中。待つ）/ unusable（gate が拒否する。停止して手で退避する手順を案内）/
+#       unmovable（リンク・フォルダー・多重リンク・代替データストリーム付き。gate も拒否する。案内せず停止する）/
+#       io-error（ロック・ACLなどで読めない。一時的な可能性があり、unusable とは扱わない）。
+# PowerShell で再現しない検査（gate は拒否するが、ここでは idle として通す）。主な拒否条件に合わせるだけで、完全な再現ではない:
+#   cacheBaseline の来歴検査（commit・hash の16進と補助ファイル名の完全性）、prior*・stageWrite*・rotation*・auxiliaryRotation* の整合、
+#   packagePrevious* の組、stageCleanup と candidateCommit の対応、migrationComplete と migrationFileComplete・phase の整合、
+#   slot の中身（state.rs:301-314。generation が32桁で nil でない UUID・sha256 の16進・bytes の範囲・status）、
+#   候補の来歴（state.rs:315-327。phase が idle 以外、または candidateCliSha256 があるときの oldCommit・candidateCommit・
+#   candidateCliSha256・candidateMaintenanceSha256・candidateSourceInfoSha256 の16進。
+#   preparedInstalledSourceInfoSha256 は stageCleanup が pending のときだけ64桁の16進を要する: state.rs:196-200）、
+#   64 KiB 以下でも読取り中に変わる更新の検出（read_state の require_unchanged）。
+# キー名・値の検査は serde と同じく大文字小文字を区別し（Ordinal）、正規表現は \A…\z で全体に一致させる
+# （$ は末尾の改行の前でも一致するため、"ready`n" のような値が通ってしまう）。
+# 状態ファイルがないとCoreが先へ進めない成果物。stage は src/rust/update/coordinator.rs の begin が、状態がないとき
+# 存在するだけで毎回拒否する（:1706 の ensure!(!exists(&stage)?, "An unowned update stage was preserved")）。
+# source-info.candidate.json（:2536-2537）と bin\.prunlet-candidate-<補助名>（integration.rs:179-198）は、中身が
+# 新しい候補のhashと異なると後の工程が止まる。補助名は src/rust/update/state.rs の AUXILIARY_NAMES と同じ。
+$script:UpdateStateDependentItems = @(
+    '.prunlet-update-stage'
+    'source-info.candidate.json'
+    foreach ($auxiliaryName in @('Install-Prunlet.ps1', 'start-prunlet-mcp.ps1', 'configuration-common.ps1', 'maintenance-task.ps1', 'uninstall-maintenance.ps1', 'install-codex.ps1', 'uninstall-codex.ps1', 'install-agent-instructions.ps1', 'PRUNLET.md')) { 'bin\.prunlet-candidate-' + $auxiliaryName }
+)
+function Get-UpdateStateDependentItem([string]$Root) {
+    foreach ($relative in $script:UpdateStateDependentItems) {
+        $path = Join-Path $Root $relative
+        if (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue) { $path }
+    }
+}
+$script:UpdateStateFieldTypes = [hashtable]::new(@{
+    product = 's'; schema = 'i32'; phase = 's'; epoch = 'i32'; oldCommit = 's'; preparedInstalledSourceInfoSha256 = 's'; candidateCommit = 's'
+    candidateCliSha256 = 's'; candidateMaintenanceSha256 = 's'; candidateSourceInfoSha256 = 's'; cleanupCli = 's'; cleanupMaintenance = 's'
+    cleanupHook = 's'; stageCleanup = 's'; integrationReady = 'b'; migrationComplete = 'b'; migrationFileComplete = 'ob'
+    slotCli = 'slot'; slotMaintenance = 'slot'; slotHook = 'slot'; packageName = 's'; packageStatus = 's'; packagePreviousSha256 = 's'
+    packagePreviousBytes = 'i64'; priorStageCommit = 's'; priorStageInfoSha256 = 's'; priorPreviousInfoSha256 = 's'; priorOwnerSha256 = 's'
+    priorCliSha256 = 's'; priorMaintenanceSha256 = 's'; priorHookSha256 = 's'; priorAuxiliarySha256 = 'omap'; cacheBaseline = 'baseline'
+    stageWriteName = 's'; stageWriteOldSha256 = 's'; stageWriteNewSha256 = 's'; stageWriteBytes = 'i64'; rotationName = 's'; rotationStatus = 's'
+    rotationPriorSha256 = 's'; rotationCandidateSha256 = 's'; rotationBackupName = 's'; rotationCliBackup = 's'; rotationMaintenanceBackup = 's'
+    rotationHookBackup = 's'; auxiliaryBackupSha256 = 'map'; auxiliaryRotationName = 's'; auxiliaryRotationStatus = 's'
+    auxiliaryRotationOldSha256 = 's'; auxiliaryRotationNewSha256 = 's'
+}, [StringComparer]::Ordinal)
+$script:UpdateStateSlotFields = [hashtable]::new(@{ generation = 's'; sha256 = 's'; bytes = 'i64'; status = 's' }, [StringComparer]::Ordinal)
+$script:UpdateStateBaselineFields = [hashtable]::new(@{ commit = 's'; ownerSha256 = 's'; sourceInfoSha256 = 's'; cliSha256 = 's'; maintenanceSha256 = 's'; hookSha256 = 's'; auxiliarySha256 = 'map' }, [StringComparer]::Ordinal)
+function Test-JsonDuplicateKey($Element) {
+    if ($Element.ValueKind -eq 'Object') {
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($property in $Element.EnumerateObject()) {
+            if (!$names.Add($property.Name) -or (Test-JsonDuplicateKey $property.Value)) { return $true }
+        }
+    } elseif ($Element.ValueKind -eq 'Array') {
+        foreach ($child in $Element.EnumerateArray()) { if (Test-JsonDuplicateKey $child) { return $true } }
+    }
+    return $false
+}
+# serde の型検査に合わせる: 文字列は文字列だけ（null 不可）、整数は小数・指数を含まない整数だけ、Option は null も可。
+function Test-UpdateStateValueType($Element, [string]$Type) {
+    switch -CaseSensitive ($Type) {
+        's' { return $Element.ValueKind -eq 'String' }
+        'b' { return $Element.ValueKind -eq 'True' -or $Element.ValueKind -eq 'False' }
+        'ob' { return $Element.ValueKind -eq 'Null' -or $Element.ValueKind -eq 'True' -or $Element.ValueKind -eq 'False' }
+        # "-0" は serde_json が浮動小数として読むため、整数型では拒否される。
+        'i32' { $n = 0; return $Element.ValueKind -eq 'Number' -and $Element.GetRawText() -cmatch '\A(0|-?[1-9][0-9]*)\z' -and [int]::TryParse($Element.GetRawText(), [ref]$n) }
+        'i64' { $n = [long]0; return $Element.ValueKind -eq 'Number' -and $Element.GetRawText() -cmatch '\A(0|-?[1-9][0-9]*)\z' -and [long]::TryParse($Element.GetRawText(), [ref]$n) }
+        'map' { if ($Element.ValueKind -ne 'Object') { return $false }; foreach ($p in $Element.EnumerateObject()) { if ($p.Value.ValueKind -ne 'String') { return $false } }; return $true }
+        'omap' { return $Element.ValueKind -eq 'Null' -or (Test-UpdateStateValueType $Element 'map') }
+        'slot' { return $Element.ValueKind -eq 'Null' -or (Test-UpdateStateObject $Element $script:UpdateStateSlotFields) }
+        'baseline' { return $Element.ValueKind -eq 'Null' -or (Test-UpdateStateObject $Element $script:UpdateStateBaselineFields) }
+    }
+    return $false
+}
+# deny_unknown_fields: 未知のキーがあれば拒否。既知のキーは型を検査する（欠落は serde の default で許される）。
+function Test-UpdateStateObject($Element, [hashtable]$Fields) {
+    if ($Element.ValueKind -ne 'Object') { return $false }
+    foreach ($property in $Element.EnumerateObject()) {
+        if (!$Fields.ContainsKey($property.Name) -or !(Test-UpdateStateValueType $property.Value $Fields[$property.Name])) { return $false }
+    }
+    return $true
+}
+# 案内に出す product・schema・phase。型と個数が合う（キーが1つだけで、文字列または整数）ものだけを読み、
+# 読めなかったものは unknown にする（前方互換: 新しい版が書いた正常なファイルを、古い案内で退避してしまわないため）。
+# 表示するだけの値なので、制御文字は ? に置き換え、長い値は切り詰める。
+function Get-UpdateStateIdentity($Root) {
+    $identity = @{ product = 'unknown'; schema = 'unknown'; phase = 'unknown' }
+    foreach ($key in @('product', 'schema', 'phase')) {
+        $found = @($Root.EnumerateObject() | Where-Object { $_.Name -ceq $key })
+        if ($found.Count -ne 1) { continue }
+        $value = $found[0].Value
+        $text = $null
+        if ($key -ceq 'schema') { if ($value.ValueKind -eq 'Number') { $text = $value.GetRawText() } }
+        elseif ($value.ValueKind -eq 'String') { $text = $value.GetString() }
+        if ($null -eq $text -or !$text.Length) { continue }
+        $text = [regex]::Replace($text, '\p{C}', '?')
+        if ($text.Length -gt 64) { $text = $text.Substring(0, 64) + '...' }
+        $identity[$key] = $text
+    }
+    return $identity
+}
+function Get-UpdateStateVerdict([byte[]]$Bytes) {
+    $verdict = { param([string]$Kind, $Identity) [pscustomobject]@{ kind = $Kind; product = $Identity.product; schema = $Identity.schema; phase = $Identity.phase } }
+    $unknown = @{ product = 'unknown'; schema = 'unknown'; phase = 'unknown' }
+    if ($Bytes.Length -gt 65536) { return (& $verdict 'unusable' $unknown) }
+    $document = $null
+    try {
+        $text = [Text.UTF8Encoding]::new($false, $true).GetString($Bytes)
+        if ($text.Length -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+        $options = [Text.Json.JsonDocumentOptions]::new()
+        $options.MaxDepth = 128
+        $document = [Text.Json.JsonDocument]::Parse($text, $options)
+    } catch { return (& $verdict 'unusable' $unknown) }
+    try {
+        $root = $document.RootElement
+        if ($root.ValueKind -ne 'Object') { return (& $verdict 'unusable' $unknown) }
+        $identity = Get-UpdateStateIdentity $root
+        # 既知の進行中のphaseは、ほかの検査より先に判定する（更新の途中なので待つ）。
+        $phases = @($root.EnumerateObject() | Where-Object { $_.Name -ceq 'phase' })
+        if ($phases.Count -eq 1 -and $phases[0].Value.ValueKind -eq 'String' -and $phases[0].Value.GetString() -cin @('switching', 'migrating', 'cleanup')) { return (& $verdict 'in-progress' $identity) }
+        # キー重複は serde 側（parse_unique）が解析の失敗として拒否するため、読めた値も使わず unknown にする。
+        if (Test-JsonDuplicateKey $root) { return (& $verdict 'unusable' $unknown) }
+        $names = @($root.EnumerateObject() | ForEach-Object { $_.Name })
+        if (@('product', 'schema', 'phase', 'epoch' | Where-Object { $_ -cnotin $names }).Count) { return (& $verdict 'unusable' $identity) }
+        if (!(Test-UpdateStateObject $root $script:UpdateStateFieldTypes)) { return (& $verdict 'unusable' $identity) }
+        $values = [hashtable]::new([StringComparer]::Ordinal)
+        foreach ($property in $root.EnumerateObject()) { $values[$property.Name] = $property.Value }
+        $enums = @{ cleanupCli = 'pending|attempting|done'; cleanupMaintenance = 'pending|attempting|done'; cleanupHook = 'pending|attempting|done'; stageCleanup = 'none|pending|attempting|done'; packageStatus = 'none|writing|ready' }
+        $valid = $values['product'].GetString() -ceq 'Prunlet' -and $values['schema'].GetRawText() -ceq '1' -and $values['epoch'].GetRawText() -ceq '1' -and $values['phase'].GetString() -ceq 'idle'
+        foreach ($name in $enums.Keys) { if ($values.ContainsKey($name) -and $values[$name].GetString() -cnotmatch ('\A(' + $enums[$name] + ')\z')) { $valid = $false } }
+        if ($values.ContainsKey('packageName') -and $values['packageName'].GetString() -cnotmatch '\A(package\.zip|package-[0-9a-f]{32}\.zip)\z') { $valid = $false }
+        if (!$valid) { return (& $verdict 'unusable' $identity) }
+        return (& $verdict 'idle' $identity)
+    } finally { $document.Dispose() }
+}
+function Get-UpdateStateClassification([string]$Path) {
+    $result = { param([string]$Kind, $Verdict, [string]$Detail) [pscustomobject]@{ kind = $Kind; product = $Verdict.product; schema = $Verdict.schema; phase = $Verdict.phase; detail = $Detail } }
+    $unknown = @{ product = 'unknown'; schema = 'unknown'; phase = 'unknown' }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force
+        # リンク・フォルダーは辿らない（gate の read_state も拒否する）。中身を読まず、案内せず停止する。
+        if ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) { return (& $result 'unmovable' $unknown '') }
+        # 多重リンクと代替データストリームは gate が拒否する。別の名前から同じ実体を指す側があるため、手で退避する案内の対象にしない。
+        $plain = !$item.LinkType -and !@(Get-Item -LiteralPath $Path -Stream * | Where-Object { $_.Stream -cne ':$DATA' }).Count
+        $verdict = Get-UpdateStateVerdict ([IO.File]::ReadAllBytes($Path))
+    } catch {
+        $cursor = $_.Exception
+        while ($cursor) {
+            if ($cursor -is [IO.IOException] -or $cursor -is [UnauthorizedAccessException]) { return (& $result 'io-error' $unknown $cursor.Message) }
+            $cursor = $cursor.InnerException
+        }
+        throw
+    }
+    if ($verdict.kind -ceq 'in-progress') { return (& $result 'in-progress' $verdict '') }
+    if (!$plain) { return (& $result 'unmovable' $verdict '') }
+    return (& $result $verdict.kind $verdict '')
+}
+# ---- 更新状態ファイルの分類ここまで ----
 function New-TrackedDirectory([string]$Path) {
     $full = Assert-ExternalPath $Path 'Installation directory'
     $missing = [Collections.Generic.List[string]]::new()
@@ -1055,7 +1244,7 @@ function Get-ManagedInstallationSnapshot([string]$Root) {
     $configuration = Read-ManagedInstallationJson (Join-Path $full 'config.json')
     $provenance = Read-ManagedInstallationJson (Join-Path $full 'source-info.json')
     $info = $provenance.value
-    if (![string]::Equals($info.repository,$Repository,[StringComparison]::OrdinalIgnoreCase) -or ![string]::Equals($info.runtime,$Runtime,[StringComparison]::Ordinal) -or $info.commitSha -notmatch '^[0-9a-fA-F]{40}$' -or $configuration.value.schema -ne 1) { throw (Format-PrunletMessage 'Managed installation metadata does not match the requested product.') }
+    if (![string]::Equals($info.repository,$Repository,[StringComparison]::OrdinalIgnoreCase) -or ![string]::Equals($info.runtime,$Runtime,[StringComparison]::Ordinal) -or $info.commitSha -cnotmatch '\A[0-9a-fA-F]{40}\z' -or $configuration.value.schema -ne 1) { throw (Format-PrunletMessage 'Managed installation metadata does not match the requested product.') }
     $recoveryPath = Assert-PlainPath ([string]$configuration.value.backupDirectory) 'Managed recovery'
     $recovery = if (Test-InTree $recoveryPath $full) { Assert-ManagedExistingPath $recoveryPath -RegisteredInstallation:$registered } else { Assert-ExternalPath $recoveryPath 'Configured backupDirectory' }
     if ((Test-InTree $full $recovery) -or (Test-InTree $recovery (Join-Path $full 'bin'))) { throw (Format-PrunletMessage 'Managed recovery overlaps installed products.') }
@@ -1063,7 +1252,7 @@ function Get-ManagedInstallationSnapshot([string]$Root) {
     foreach ($entry in @(@('prunlet.exe','executableSha256'),@('prunlet-maintenance.exe','maintenanceExecutableSha256'),@('prunlet-hook.exe','hookExecutableSha256'))) {
         $path = Assert-PlainPath (Join-Path $full ('bin\'+$entry[0])) 'Managed product'
         $expected = [string]$info.($entry[1])
-        if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) { throw (Format-PrunletMessage 'Managed installation product hash mismatch.') }
+        if ($expected -cnotmatch '\A[0-9a-fA-F]{64}\z' -or !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) { throw (Format-PrunletMessage 'Managed installation product hash mismatch.') }
         $hashes[$entry[0]] = $expected.ToUpperInvariant()
     }
     # この関数は検証スクリプトがASTから単体で読み込んで呼ぶため、スクリプト変数に依存せず表を直接持つ。
@@ -1071,7 +1260,7 @@ function Get-ManagedInstallationSnapshot([string]$Root) {
         $relative = 'bin\'+$name
         $path = Assert-PlainPath (Join-Path $full $relative) 'Managed auxiliary product'
         $expected = [string]$info.auxiliarySha256.($relative)
-        if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) { throw (Format-PrunletMessage 'Managed installation auxiliary hash mismatch.') }
+        if ($expected -cnotmatch '\A[0-9a-fA-F]{64}\z' -or !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $expected) { throw (Format-PrunletMessage 'Managed installation auxiliary hash mismatch.') }
         $hashes[$relative] = $expected.ToUpperInvariant()
     }
     if (Test-Path -LiteralPath (Join-Path $full 'bin\codex-pretooluse.ps1')) { throw (Format-PrunletMessage 'Unowned retired backend was preserved; managed update cannot replace it.') }
@@ -1175,7 +1364,7 @@ function Expand-VerifiedPackage([string]$Archive, [string]$Destination, $Release
             $key = 'bin/' + $name
             if (@($manifest['files'].Keys) -cnotcontains $key) { throw (Format-PrunletMessage 'Package metadata is missing: {entry}' @{ entry = $key }) }
             $item = $manifest['files'][$key]
-            if ($item -isnot [Collections.IDictionary] -or [string]$item['sha256'] -cnotmatch '^[0-9A-F]{64}$' -or [long]$item['bytes'] -ne $entries[$key].Length) { throw (Format-PrunletMessage 'Package metadata is invalid: {entry}' @{ entry = $key }) }
+            if ($item -isnot [Collections.IDictionary] -or [string]$item['sha256'] -cnotmatch '\A[0-9A-F]{64}\z' -or [long]$item['bytes'] -ne $entries[$key].Length) { throw (Format-PrunletMessage 'Package metadata is invalid: {entry}' @{ entry = $key }) }
             $path = Join-Path $Destination ('bin\' + $name)
             $source = $entries[$key].Open()
             try {
@@ -1226,7 +1415,7 @@ function Test-PackageSupportsUpdateTask([string]$PackageBin) {
 if (!$IsWindows) { throw (Format-PrunletMessage 'Prunlet installation requires Windows and PowerShell 7.') }
 if ($PrepareStartupUpdate) { throw (Format-PrunletMessage 'Startup preparation is not part of manual installation. Use the registered MCP startup entry to verify and prepare a published release package.') }
 if ($RegisterAgentInstructions -and !$RegisterCodex) { throw (Format-PrunletMessage 'RegisterAgentInstructions requires explicit -RegisterCodex.') }
-if ($Repository -cnotmatch '^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$') { throw (Format-PrunletMessage 'Repository must be a GitHub owner/repository name.') }
+if ($Repository -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\z') { throw (Format-PrunletMessage 'Repository must be a GitHub owner/repository name.') }
 $nativeArchitecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 if ($nativeArchitecture -eq 'Arm64' -and !$PSBoundParameters.ContainsKey('Runtime')) { throw (Format-PrunletMessage 'On Windows ARM64 explicitly choose -Runtime win-arm64 (or win-x64 for emulation).') }
 if ($nativeArchitecture -notin @('X64', 'Arm64')) { throw (Format-PrunletMessage 'Unsupported Windows architecture: {architecture}' @{ architecture = $nativeArchitecture }) }
@@ -1305,10 +1494,24 @@ try {
     # 更新状態がidleでない（切替・移行・後片付けの途中）間は導入しない。製品を上書きすると、途中の更新を
     # 再開できなくなり、更新状態がidleへ戻らないままCLIの起動gateが止まり続ける。
     $updateStatePath = Join-Path $InstallDirectory '.prunlet-update-state.json'
-    if (Test-Path -LiteralPath $updateStatePath -PathType Leaf) {
-        $updateStatePhase = $null
-        try { $updateStatePhase = ([IO.File]::ReadAllText($updateStatePath) | ConvertFrom-Json).phase } catch { }
-        if ($null -ne $updateStatePhase -and $updateStatePhase -cne 'idle') { throw (Format-PrunletMessage 'A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.' @{ phase = $updateStatePhase }) }
+    # 分類は CLI の起動gateに合わせる（Get-UpdateStateClassification のコメントに、再現しない検査を書く）。
+    # インストーラーは更新状態と stage を一切変更しない（移動も削除もしない）。停止して、手で退避する手順を案内するだけ。
+    #   in-progress（switching・migrating・cleanup）: 更新の途中なので待つ。
+    #   unusable: 解析できない・phase が無い・idle 以外の未知の phase・product/schema/epoch の不一致・未知のキー・キー重複・64 KiB 超。
+    #             停止し、状態ファイルのパス・product/schema/phase・一緒に退避する成果物を案内する。
+    #   unmovable: リンク・フォルダー・多重リンク・代替データストリーム付き。案内せず停止する。
+    #   io-error: ロック・ACL などで読めない。一時的な可能性があるため unusable とは扱わない。
+    if (Get-Item -LiteralPath $updateStatePath -Force -ErrorAction SilentlyContinue) {
+        $updateStateInfo = Get-UpdateStateClassification $updateStatePath
+        if ($updateStateInfo.kind -ceq 'io-error') { throw (Format-PrunletMessage 'The Prunlet update state file {path} could not be read ({error}); it may be locked or blocked by permissions, so it was not treated as unusable. Nothing was installed. Close programs that use it or fix its permissions, then install again.' @{ path = $updateStatePath; error = $updateStateInfo.detail }) }
+        if ($updateStateInfo.kind -ceq 'in-progress') { throw (Format-PrunletMessage 'A Prunlet update is in progress (phase: {phase}); nothing was installed. Let the update finish, then install again.' @{ phase = $updateStateInfo.phase }) }
+        if ($updateStateInfo.kind -ceq 'unmovable') { throw (Format-PrunletMessage 'The Prunlet update state file {path} is a link or folder, or has several hard links or alternate data streams, so it cannot be handled safely by this installer; nothing was installed. Inspect it yourself, then install again.' @{ path = $updateStatePath }) }
+        if ($updateStateInfo.kind -ceq 'unusable') {
+            # 状態ファイルがないと Core が先へ進めない成果物のうち、実際にあるものだけを案内する（Get-UpdateStateDependentItem）。
+            $dependentItems = @(Get-UpdateStateDependentItem $InstallDirectory)
+            $itemText = if ($dependentItems.Count) { ($dependentItems | ForEach-Object { [Environment]::NewLine + '  ' + $_ }) -join '' } else { ' ' + (Format-PrunletMessage '(none exist)') }
+            throw (Format-PrunletMessage 'The Prunlet update state file {path} cannot be used (product: {product}, schema: {schema}, phase: {phase}), so the update cannot finish by itself; nothing was installed. If the product is Prunlet and the schema is not 1, a newer Prunlet may have written it, so install with the newest installer instead of moving the file. Otherwise move it by hand: (1) confirm that no Prunlet update, update task, MCP server, or installer is running; (2) move the update state file and the items listed below to a folder outside the installation directory (move them; do not delete them), because an update stage left without its state file stops every later update; (3) run the installer again. Items to move with the state file:{items}' @{ path = $updateStatePath; product = $updateStateInfo.product; schema = $updateStateInfo.schema; phase = $updateStateInfo.phase; items = $itemText })
+        }
     }
     # 既定ブランチのHEADではなく、署名済みの更新ZIPを持つ公開済み最新releaseを導入する。
     # ソースのビルドをしないため、Rust・MSVC・Windows SDKは不要。

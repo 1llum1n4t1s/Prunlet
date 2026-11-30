@@ -1723,11 +1723,130 @@ Windowsのファイル削除では、[PRUNLET.md](PRUNLET.md)を読み、Prunlet
         Assert-True ((Get-FileHash -LiteralPath $statePath).Hash -ceq $beforeState -and (Get-FileHash -LiteralPath (Join-Path $root 'source-info.json')).Hash -ceq $beforeInfo) 'The refused installation changed the state or provenance.'
         $afterProducts = (Get-ChildItem -LiteralPath (Join-Path $root 'bin') -File | Sort-Object Name | ForEach-Object { $_.Name + '=' + (Get-FileHash -LiteralPath $_.FullName).Hash }) -join ';'
         Assert-True ($afterProducts -ceq $beforeProducts) 'The refused installation changed installed products.'
+        # gate が拒否する状態ファイルは停止し、状態ファイルのパス・product/schema/phase・退避する成果物を案内する。
+        # 読めなかった値は unknown と出す（解析できないものは3つとも unknown）。
+        $phaseless = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json -AsHashtable
+        $phaseless.Remove('phase')
+        $unusablePattern = 'update state file .* cannot be used \(product: {0}, schema: {1}, phase: {2}\)'
+        foreach ($needle in @('"oldCommit"', '"stageCleanup":"pending"', '"packagePreviousBytes":0')) { Assert-True $original.Contains($needle) "The fixture state does not contain $needle." }
+        $invalidStates = @(
+            [pscustomobject]@{ name = 'unreadable'; text = '{"phase":'; pattern = ($unusablePattern -f 'unknown', 'unknown', 'unknown') },
+            [pscustomobject]@{ name = 'phaseless'; text = ($phaseless | ConvertTo-Json -Compress -Depth 16); pattern = ($unusablePattern -f 'Prunlet', '1', 'unknown') },
+            [pscustomobject]@{ name = 'bogus-phase'; text = $original.Replace('"phase":"idle"', '"phase":"bogus"'); pattern = ($unusablePattern -f 'Prunlet', '1', 'bogus') },
+            [pscustomobject]@{ name = 'unknown-field'; text = $original.Substring(0, $original.Length - 1) + ',"zzz":1}'; pattern = ($unusablePattern -f 'Prunlet', '1', 'idle') },
+            [pscustomobject]@{ name = 'product'; text = $original.Replace('"product":"Prunlet"', '"product":"Other"'); pattern = ($unusablePattern -f 'Other', '1', 'idle') },
+            [pscustomobject]@{ name = 'newer-schema'; text = $original.Replace('"schema":1', '"schema":2'); pattern = ($unusablePattern -f 'Prunlet', '2', 'idle') },
+            # serde の deny_unknown_fields はキー名の大文字小文字を区別する（PowerShell のハッシュテーブルは区別しない）。
+            [pscustomobject]@{ name = 'key-case'; text = $original.Replace('"oldCommit"', '"OldCommit"'); pattern = ($unusablePattern -f 'Prunlet', '1', 'idle') },
+            # 値の末尾の改行は、$ で検証すると通ってしまう。
+            [pscustomobject]@{ name = 'trailing-newline'; text = $original.Replace('"stageCleanup":"pending"', '"stageCleanup":"pending\n"'); pattern = ($unusablePattern -f 'Prunlet', '1', 'idle') },
+            # -0 は serde_json が浮動小数として読むため、整数の欄では拒否される。
+            [pscustomobject]@{ name = 'negative-zero'; text = $original.Replace('"packagePreviousBytes":0', '"packagePreviousBytes":-0'); pattern = ($unusablePattern -f 'Prunlet', '1', 'idle') }
+        )
+        foreach ($invalidState in $invalidStates) {
+            [IO.File]::WriteAllText($statePath, $invalidState.text, [Text.UTF8Encoding]::new($false))
+            $invalidBefore = (Get-FileHash -LiteralPath $statePath).Hash
+            $parameters.WorkDirectory = Join-Path $OutputDirectory ('installer-phase-work-' + $invalidState.name)
+            Expect-Failure { & $installer @parameters } $invalidState.pattern
+            Assert-True ((Get-FileHash -LiteralPath $statePath).Hash -ceq $invalidBefore -and (Get-FileHash -LiteralPath (Join-Path $root 'source-info.json')).Hash -ceq $beforeInfo) "The refused installation ($($invalidState.name)) changed the state or provenance."
+            $invalidProducts = (Get-ChildItem -LiteralPath (Join-Path $root 'bin') -File | Sort-Object Name | ForEach-Object { $_.Name + '=' + (Get-FileHash -LiteralPath $_.FullName).Hash }) -join ';'
+            Assert-True ($invalidProducts -ceq $beforeProducts) "The refused installation ($($invalidState.name)) changed installed products."
+        }
+        # 既知の進行中のphaseは待つ（unknown-field を併せ持つ場合も待つ側）。状態ファイルは変わらない。
+        $inProgressText = $original.Substring(0, $original.Length - 1).Replace('"phase":"idle"', '"phase":"migrating"') + ',"zzz":1}'
+        [IO.File]::WriteAllText($statePath, $inProgressText, [Text.UTF8Encoding]::new($false))
+        $inProgressBefore = (Get-FileHash -LiteralPath $statePath).Hash
+        $parameters.WorkDirectory = Join-Path $OutputDirectory 'installer-phase-work-in-progress'
+        Expect-Failure { & $installer @parameters } 'update is in progress \(phase: migrating\)'
+        Assert-True ((Test-Path -LiteralPath $statePath) -and (Get-FileHash -LiteralPath $statePath).Hash -ceq $inProgressBefore) 'The installer changed a state file whose phase is in progress.'
+        # 多重リンクの状態ファイルは、手で退避する案内をせず停止する。
+        # 削除せず名前を変えて退避し、リンク元の実体を隔離出力に置く（検証スクリプトでも削除は使わない）。
+        $hardLinkOrigin = Join-Path $OutputDirectory 'installer-phase-state-hardlink-origin.json'
+        [IO.File]::Move($statePath, $hardLinkOrigin)
+        [IO.File]::WriteAllText($hardLinkOrigin, '{"phase":', [Text.UTF8Encoding]::new($false))
+        $null = New-Item -ItemType HardLink -Path $statePath -Target $hardLinkOrigin
+        $parameters.WorkDirectory = Join-Path $OutputDirectory 'installer-phase-work-hardlink'
+        Expect-Failure { & $installer @parameters } 'cannot be handled safely by this installer'
+        Assert-True ((Test-Path -LiteralPath $statePath) -and (Get-Content -LiteralPath $statePath -Raw) -ceq '{"phase":') 'The installer changed a hard-linked state file.'
+        [IO.File]::Move($statePath, (Join-Path $OutputDirectory 'installer-phase-state-hardlink-retired.json'))
+        # 読めない（ロックされた）状態ファイルは unusable とは扱わず、手で退避する案内も出さない。
+        [IO.File]::WriteAllText($statePath, '{"phase":', [Text.UTF8Encoding]::new($false))
+        $lockedBefore = (Get-FileHash -LiteralPath $statePath).Hash
+        $parameters.WorkDirectory = Join-Path $OutputDirectory 'installer-phase-work-locked'
+        $hold = [IO.File]::Open($statePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try { Expect-Failure { & $installer @parameters } 'update state file .* could not be read' } finally { $hold.Dispose() }
+        Assert-True ((Test-Path -LiteralPath $statePath) -and (Get-FileHash -LiteralPath $statePath).Hash -ceq $lockedBefore) 'The installer changed a state file that could not be read.'
         # idleへ戻れば導入できる（拒否の条件は更新状態のphaseだけ）。
         [IO.File]::WriteAllText($statePath, $original, [Text.UTF8Encoding]::new($false))
         $parameters.WorkDirectory = Join-Path $OutputDirectory 'installer-phase-work-2'
         $rerun = & $installer @parameters | ConvertFrom-Json -AsHashtable
         Assert-True ($rerun.status -ceq 'installed' -and (Get-InstalledCommit $root) -ceq $manualCommit) 'The installer did not install once the update state was idle.'
+        Assert-True ([IO.File]::ReadAllText($statePath) -ceq $original) 'The installer changed the idle update state.'
+    }
+    Test-Case 'Installer stops on an unusable update state and the manual move lets the next update proceed' {
+        # 使えない状態ファイルでは停止し、案内どおりに手で退避（状態ファイルと成果物を導入先の外へ移動）した後に、
+        # 再導入でき、次の起動時更新が延期されずに進む。インストーラーは更新状態とstageを一切変更しない。
+        $noCodex = Join-Path $OutputDirectory 'manual-move-no-codex'
+        $root = Install-PreviousRelease 'manual-move-install' $noCodex
+        $null = Publish-NextRelease $root -Prestage
+        $statePath = Join-Path $root '.prunlet-update-state.json'
+        $stagePath = Join-Path $root '.prunlet-update-stage'
+        $candidatePath = Join-Path $root 'source-info.candidate.json'
+        $auxCandidatePath = Join-Path $root 'bin\.prunlet-candidate-PRUNLET.md'
+        $original = [IO.File]::ReadAllText($statePath)
+        Assert-True ((Test-Path -LiteralPath $stagePath -PathType Container) -and $original.Contains('"phase":"idle"')) 'The fixture did not leave an idle state with a stage.'
+        # 状態ファイルを使えなくし、更新の途中に残る一時ファイル（候補）も置く。
+        [IO.File]::WriteAllText($statePath, $original.Replace('"phase":"idle"', '"phase":"bogus"'), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($candidatePath, '{}', [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($auxCandidatePath, 'leftover', [Text.UTF8Encoding]::new($false))
+        $manualCommit = '3' * 40
+        $global:PrunletLatestFixture.sha = $manualCommit
+        $global:PrunletLatestFixture.source = $fixtureSource
+        $global:PrunletLatestFixture.publish = $oldPublish
+        $parameters = @{ UpdateBackupRoot = $fixtureUpdateBackupRoot; InstallDirectory = $root; WorkDirectory = (Join-Path $OutputDirectory 'manual-move-work-1'); CodexHome = $noCodex }
+        $stateBefore = (Get-FileHash -LiteralPath $statePath).Hash
+        $stageSnapshot = { (Get-ChildItem -LiteralPath $stagePath -Recurse -Force -File | Sort-Object FullName | ForEach-Object { $_.FullName.Substring($stagePath.Length) + '=' + (Get-FileHash -LiteralPath $_.FullName).Hash }) -join "`n" }
+        $stageBefore = & $stageSnapshot
+        $caught = $null
+        try { & $installer @parameters | Out-Null } catch { $caught = $_.ToString() }
+        Assert-True ($null -ne $caught) 'The installer did not stop on the unusable update state.'
+        # 文言: 状態ファイルのパス・product/schema/phase・実際に存在する成果物のパスすべて。存在しないものは出さない。
+        Assert-True ($caught -match 'cannot be used \(product: Prunlet, schema: 1, phase: bogus\)') "The message does not show product, schema and phase: $caught"
+        foreach ($expectedPath in @($statePath, $stagePath, $candidatePath, $auxCandidatePath)) { Assert-True ($caught.Contains($expectedPath)) "The message does not name $expectedPath : $caught" }
+        Assert-True (!$caught.Contains((Join-Path $root 'bin\.prunlet-candidate-Install-Prunlet.ps1'))) "The message names an item that does not exist: $caught"
+        Assert-True ($caught -match 'move them; do not delete them') "The message does not say to move, not delete: $caught"
+        Assert-True ((Get-FileHash -LiteralPath $statePath).Hash -ceq $stateBefore -and (& $stageSnapshot) -ceq $stageBefore -and (Test-Path -LiteralPath $candidatePath) -and (Test-Path -LiteralPath $auxCandidatePath)) 'The refused installation changed the update state or the update files.'
+        Assert-True ((Get-InstalledCommit $root) -ceq $oldCommit) 'The refused installation changed the installed commit.'
+        # 手で退避する手順の確認: まず状態ファイルだけを外へ移す。stage が残る間は、次の更新は延期される（stage が止める根拠）。
+        $moved = Join-Path $OutputDirectory 'manual-move-retired'
+        New-Item -ItemType Directory -Path $moved | Out-Null
+        [IO.File]::Move($statePath, (Join-Path $moved 'state.json'))
+        $null = Publish-NextRelease $root
+        $stateOnly = Invoke-UpdateOnlyCaptured $root $noCodex
+        Assert-True ($stateOnly.exitCode -eq 0 -and $stateOnly.text -match 'An unowned update stage was preserved' -and (Get-InstalledCommit $root) -ceq $oldCommit) "Moving only the state file did not defer the update on the leftover stage: $($stateOnly.text)"
+        Assert-True ((& $stageSnapshot) -ceq $stageBefore) 'The deferred update changed the leftover stage.'
+        # 案内された成果物もすべて外へ移す。
+        [IO.Directory]::Move($stagePath, (Join-Path $moved 'stage'))
+        [IO.File]::Move($candidatePath, (Join-Path $moved 'source-info.candidate.json'))
+        [IO.File]::Move($auxCandidatePath, (Join-Path $moved 'prunlet-candidate-PRUNLET.md'))
+        $parameters.WorkDirectory = Join-Path $OutputDirectory 'manual-move-work-2'
+        # Publish-NextRelease が fixture を新しい release に上書きしたため、手動導入する commit に戻す。
+        $global:PrunletLatestFixture.sha = $manualCommit
+        $global:PrunletLatestFixture.source = $fixtureSource
+        $global:PrunletLatestFixture.publish = $oldPublish
+        $reinstall = & $installer @parameters | ConvertFrom-Json -AsHashtable
+        Assert-True ($reinstall.status -ceq 'installed' -and (Get-InstalledCommit $root) -ceq $manualCommit) "The installer did not install after the manual move (status: $($reinstall.status), commit: $(Get-InstalledCommit $root))."
+        Assert-True (!(Test-Path -LiteralPath $statePath) -and !(Test-Path -LiteralPath $stagePath)) 'The installer created an update state or stage.'
+        # 次の起動時更新は延期されずに進む（手動導入したcommitを導入済みとして、次のreleaseを公開する）。
+        $laterCommit = '4' * 40
+        $null = Publish-NextRelease $root $laterCommit $manualCommit
+        $result = Invoke-UpdateOnlyUntilApplied $root $noCodex $laterCommit
+        Assert-True ($result.exitCode -eq 0 -and (Get-InstalledCommit $root) -ceq $laterCommit -and (Get-UpdatePhase $root) -ceq 'idle') "The update after the manual move did not apply: $($result.text)"
+        Assert-True ($result.text -notmatch '(?i)deferred') "The update after the manual move was deferred: $($result.text)"
+        foreach ($name in @('prunlet.exe', 'prunlet-maintenance.exe', 'prunlet-hook.exe')) {
+            Assert-True ((Get-FileHash -LiteralPath (Join-Path $root ('bin\' + $name))).Hash -ceq (Get-FixtureProductHash $laterCommit $name)) "The update after the manual move left a previous product: $name"
+        }
+        Assert-True ((Get-ChildItem -LiteralPath $moved -Force).Count -eq 4) 'The moved items were not kept.'
     }
     Test-Case 'Update-only launcher reports the CLI refusal reason when it defers an update' {
         $noCodex = Join-Path $OutputDirectory 'update-reason-no-codex'
