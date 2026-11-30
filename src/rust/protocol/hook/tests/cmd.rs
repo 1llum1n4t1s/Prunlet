@@ -57,8 +57,10 @@ fn cmd_wrapper_switch_forms_inspect_the_body() {
         );
     }
     // 本文switchのない`cmd`（`cmd`・`cmd /d`）は、標準入力から命令を読むためCMD-R10で拒否する（`/?`は通す）。
+    // pwshからの本文switchなしの`cmd`は、cmd.exeが読み直すWindowsだけに当てる。
     for command in ["cmd", "cmd /d", "cmd /d /q", "cmd.exe"] {
-        for shell in ["cmd.exe", "pwsh"] {
+        let shells: &[&str] = if cfg!(windows) { &["cmd.exe", "pwsh"] } else { &["cmd.exe"] };
+        for &shell in shells {
             let reason = reason(command, "exec_command", Some(shell)).expect(command);
             assert!(reason.contains("CMD-R10"), "{shell}: {command}: {reason}");
         }
@@ -682,7 +684,10 @@ fn cmd_reanalysis_rules_keep_ordinary_commands_allowed() {
     }
     // CMD-R8b: pwshの値に`"`を含む形は、cmd.exeへ渡る引用の位置を確定できないため常に拒否する
     // （旧規則では現在のpwsh 7.xで通っていた。設計4節）。
-    assert!(denied(r#"cmd /c 'dir "C:\a b"'"#, "pwsh"));
+    // cmd.exeが読み直すWindowsだけに当てる。
+    if cfg!(windows) {
+        assert!(denied(r#"cmd /c 'dir "C:\a b"'"#, "pwsh"));
+    }
 }
 
 /// CMD-R8b: MSYS・pwshがcmd.exeへ渡すコマンド行の引数の組み立て（`"`を含まない値だけ。`"`を含む値はR8bが拒否する）。
@@ -1173,7 +1178,7 @@ fn cmd_r11_colon_parenthesised_values_are_rejected_for_every_alias() {
 /// `call`は後ろを読み直すため、`^`を含む実行名（`call ^^^del x`）は拒否し、`^`の無い`call`は通す。
 #[test]
 fn cmd_call_rejects_a_caret_in_the_command_name() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in [
             "call ^^^del x",
             "CALL ^^^del x",
@@ -1203,7 +1208,7 @@ fn cmd_call_rejects_a_caret_in_the_command_name() {
 /// `for /f`は`in`・`do`を追跡しない。`delims=do`のような値があっても、`for /f`の後ろに`'`・`` ` ``があれば拒否する。
 #[test]
 fn cmd_r9_for_f_rejects_a_quote_after_it_even_when_in_and_do_are_hidden_in_values() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in [
             "for /f \"delims=do\" %i in ('del x') do @echo %i",
             "for /f delims^=do %i in ('del x') do @echo %i",
@@ -1243,7 +1248,7 @@ fn cmd_r11_start_process_checks_every_positional_argument() {
 /// 前の語に区切りで直結した`for /f`・`call`・`cmd /c`・`start`も、直結しない形と同じく拒否する。
 #[test]
 fn cmd_r9_keywords_glued_to_the_previous_word_are_rejected() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in [
             "if 1==1,for /f %i in ('del x') do echo %i",
             "if 1 == 1,for /f %i in ('del x') do echo %i",
@@ -1270,7 +1275,7 @@ fn cmd_r9_keywords_glued_to_the_previous_word_are_rejected() {
 /// `if`の条件の後ろの`=`（`==`を除いて残る`=`）と、shell不明での`if=`・`for=`・`call=`を拒否する。
 #[test]
 fn cmd_r9_if_condition_forms_and_keyword_assignments_are_rejected() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in [
             "if 1 == 1=del x",
             "if 1== 1=del x",
@@ -1284,8 +1289,10 @@ fn cmd_r9_if_condition_forms_and_keyword_assignments_are_rejected() {
         }
     }
     // shell不明（候補の読み）では、`=`で続くキーワードをPOSIXの代入として通さない。
-    for command in ["call=^^^del x", "if=1==1 del x", "for=/f %i in (a) do echo", "CALL=^x"] {
-        assert!(reason(command, "exec_command", None).is_some(), "{command}");
+    if cfg!(windows) {
+        for command in ["call=^^^del x", "if=1==1 del x", "for=/f %i in (a) do echo", "CALL=^x"] {
+            assert!(reason(command, "exec_command", None).is_some(), "{command}");
+        }
     }
     for command in ["call=^^^del x", "if=1==1 del x", "CALL=^x"] {
         assert!(reason(command, "exec_command", Some("cmd")).is_some(), "{command}");
@@ -1340,7 +1347,7 @@ fn cmd_r9_for_f_is_rejected_whenever_for_slash_f_and_a_quote_appear_anywhere() {
             commands.push(format!("{prefix}for{gap}/f \"usebackq\" %i in (`del x`) do echo %i"));
         }
     }
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in &commands {
             assert!(reason(command, "exec_command", shell).is_some(), "{shell:?} {command:?}");
         }
@@ -1354,7 +1361,7 @@ fn cmd_r9_for_f_is_rejected_whenever_for_slash_f_and_a_quote_appear_anywhere() {
 /// `;`で文が割れても、末尾が`if`の文に続く文は`if`を前置きして検査する。
 #[test]
 fn cmd_r9_if_followed_by_a_semicolon_prefixes_the_next_statement() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in [
             "@ if ;1==1 del x",
             "for %a in (1) do if ;1==1 del x",
@@ -1390,7 +1397,7 @@ fn cmd_r11_start_process_trims_trailing_separators_repeatedly() {
 /// `if`の条件で、`==`の右辺の後ろの`=`は区切りとして読まれるため、3シェルとも拒否する。
 #[test]
 fn cmd_r9_if_comparison_rejects_an_equals_after_the_right_hand_side() {
-    for shell in [None, Some("bash"), Some("cmd")] {
+    for &shell in cmd_rule_shells() {
         for command in ["if 1==1=del x", "if 1==1=^del x", "IF 1==1=echo x"] {
             assert!(reason(command, "exec_command", shell).is_some(), "{shell:?} {command}");
         }

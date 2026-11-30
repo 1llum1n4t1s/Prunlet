@@ -43,6 +43,15 @@ fn reason(command: &str, tool: &str, shell: Option<&str>) -> Option<String> {
         Err(error) => Some(super::uninspectable_reason(&error)),
     }
 }
+/// CMD規則（R9など）の拒否を確かめるshell指定。shell不明・`bash`・`pwsh`のCMD規則はcmd.exeが読み直す
+/// Windowsだけに当てるため（`names.rs`・`inspector/`の`cfg!(windows)`）、Windows以外ではCMD明示だけを使う。
+fn cmd_rule_shells() -> &'static [Option<&'static str>] {
+    if cfg!(windows) {
+        &[None, Some("bash"), Some("cmd")]
+    } else {
+        &[Some("cmd")]
+    }
+}
 fn denied(command: &str, shell: &str) -> bool {
     reason(command, "exec_command", Some(shell)).is_some()
 }

@@ -3532,8 +3532,12 @@ mod tests {
         )?;
         assert!(started);
         assert!(!root.exists());
-        // 同期削除の実行も成功で終わる。ゴミ箱へ移すか、ボリュームが即時削除の設定なら
-        // 固定削除へ進むかは環境で決まるため、どちらも成功として受け、どちらだったかを出力する。
+        // 同期削除の実行結果は、ボリュームの設定で決まる。
+        // - 即時削除設定のボリューム（手元のTEMPなど）: 固定削除へ進み`permanently_deleted`になる。
+        // - ゴミ箱が有効なボリューム（GitHubランナーのD:など）: Shellは末尾が`.`・空白の名前を
+        //   Win32の名前変換で開けず、HRESULT 0x80070002（ファイルなし）を返す。ゴミ箱へ移せたと
+        //   確認できないため`ambiguous`で再送せず、元のrootを残す。安全側の判定であり、緩めない。
+        // どれになったかを出力し、上記以外（別のHRESULT・rootの消失を伴う`ambiguous`など）は失敗にする。
         let (_base, recycled) = trailing_name_tree("trailing-recycle")?;
         let result = delete(
             &config,
@@ -3547,15 +3551,19 @@ mod tests {
             "trailing-name sync delete status: {}",
             result.items[0].status
         );
-        assert!(
-            matches!(
-                result.items[0].status.as_str(),
-                "recycled" | "permanently_deleted"
-            ),
-            "{:?}",
-            result.items[0]
-        );
-        assert!(!recycled.exists());
+        let item = &result.items[0];
+        match item.status.as_str() {
+            "recycled" | "permanently_deleted" => assert!(!recycled.exists(), "{item:?}"),
+            "ambiguous" => {
+                let error = item.error.as_deref().unwrap_or_default();
+                assert!(
+                    error.contains("0x80070002") && error.contains("was not retried"),
+                    "{item:?}"
+                );
+                assert!(recycled.exists(), "{item:?}");
+            }
+            _ => panic!("{item:?}"),
+        }
         Ok(())
     }
     #[test]

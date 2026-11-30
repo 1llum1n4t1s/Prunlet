@@ -424,10 +424,11 @@ fn documented_cmd_rule_examples_keep_their_rule_ids() {
         ("Start-Process notepad.exe", "CMD-R11", "pwsh", false),
     ];
     for &(command, rule, shell, deny) in cases {
+        // bash・pwsh経由のCMD規則は、cmd.exeが読み直すWindowsだけに当てる。
+        if shell != "cmd.exe" && !cfg!(windows) {
+            continue;
+        }
         let actual = if shell == "bash" {
-            if !cfg!(windows) {
-                continue;
-            }
             reason(command, "Bash", None)
         } else {
             reason(command, "exec_command", Some(shell))
