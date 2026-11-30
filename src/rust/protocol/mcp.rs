@@ -1,16 +1,19 @@
-use super::bounded_input::{BoundedInput, is_invalid_utf8};
+use super::bounded_input::{BoundedInput, Line, is_invalid_utf8};
 use crate::service::{Backend, Progress};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
 type RpcResult = std::result::Result<Value, (i32, String)>;
-type Output = Arc<Mutex<io::Stdout>>;
+type Output = Arc<Mutex<dyn Write + Send>>;
 fn write(out: &Output, value: &Value) -> Result<()> {
     let mut o = out
         .lock()
@@ -105,8 +108,7 @@ fn command(params: &Value) -> std::result::Result<(&'static str, Value), (i32, S
                     .get("paths")
                     .and_then(Value::as_array)
                     .ok_or_else(|| invalid("Paths must contain 1 to 256 strings."))?;
-                if paths.len() > crate::files::MCP_PATH_LIMIT
-                    && paths.iter().all(|v| v.is_string())
+                if paths.len() > crate::files::MCP_PATH_LIMIT && paths.iter().all(|v| v.is_string())
                 {
                     return Err(invalid(crate::files::mcp_count_error()));
                 }
@@ -239,10 +241,7 @@ mod result_tests {
         let paths: Vec<Value> = (0..count).map(|i| json!(format!("C:\\a\\{i}"))).collect();
         let mut arguments = json!({"paths":paths});
         if let Some(object) = extra.as_object() {
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(object.clone());
+            arguments.as_object_mut().unwrap().extend(object.clone());
         }
         json!({"name":"delete_files","arguments":arguments})
     }
@@ -351,8 +350,20 @@ fn finish(pending: &mut Vec<JoinHandle<Result<()>>>, deferred: &mut Option<anyho
     }
 }
 pub fn run(backend: Arc<dyn Backend>) -> Result<()> {
-    let output = Arc::new(Mutex::new(io::stdout()));
     let mut reader = BoundedInput::new(io::stdin());
+    serve(
+        backend,
+        move || reader.read_stdin_line(),
+        Arc::new(Mutex::new(io::stdout())),
+    )
+}
+fn serve(
+    backend: Arc<dyn Backend>,
+    mut next_line: impl FnMut() -> io::Result<Option<Line>>,
+    output: Output,
+) -> Result<()> {
+    // workerの応答書込みが失敗したか。joinより前に分かるよう、worker自身が立てる。
+    let write_failed = Arc::new(AtomicBool::new(false));
     let mut initialized = false;
     let mut ready = false;
     let mut pending: Vec<JoinHandle<Result<()>>> = Vec::new();
@@ -360,7 +371,7 @@ pub fn run(backend: Arc<dyn Backend>) -> Result<()> {
     let mut deferred: Option<anyhow::Error> = None;
     let result = (|| -> Result<()> {
         loop {
-            let line = match reader.read_stdin_line() {
+            let line = match next_line() {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 // 不正なUTF-8の行は区切りまで消費済み。JSON-RPCのparse error（idはnull）で拒否し、
@@ -410,13 +421,16 @@ pub fn run(backend: Arc<dyn Backend>) -> Result<()> {
                     return Err(invalid("Duplicate accessMode is refused."));
                 }
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
-                if method == "tools/call" && deferred.is_some() {
-                    // 応答の書込みが既に失敗している（クライアント切断）場合、結果を返せない新しい操作は
-                    // 実行しない。受付済みの要求は`finish`で最後まで完了させる契約を維持する。
-                    return Err((
-                        -32603,
-                        "MCP output is no longer writable; the request was not executed.".into(),
-                    ));
+                // 応答の書込みが既に失敗している（クライアント切断）場合、結果を返せない新しい操作は
+                // 実行しない。受付済みの要求は`finish`で最後まで完了させる契約を維持する。
+                let unwritable = (
+                    -32603,
+                    "MCP output is no longer writable; the request was not executed.".to_string(),
+                );
+                if method == "tools/call"
+                    && (deferred.is_some() || write_failed.load(Ordering::Acquire))
+                {
+                    return Err(unwritable);
                 }
                 if method == "tools/call" && ready && params["name"] == "delete_files" {
                     // MCP要求枠は4つ。Core側のprocess共通worker上限とは独立。
@@ -426,10 +440,15 @@ pub fn run(backend: Arc<dyn Backend>) -> Result<()> {
                         if let Err(error) = join_worker(handle) {
                             deferred.get_or_insert(error);
                         }
+                        // 待つ間に書込み失敗が判明したら、新しい削除は起動しない。
+                        if deferred.is_some() || write_failed.load(Ordering::Acquire) {
+                            return Err(unwritable);
+                        }
                     }
                     let b = backend.clone();
                     let o = output.clone();
                     let i = id.clone();
+                    let failed = write_failed.clone();
                     pending.push(thread::spawn(move || {
                         // backendのpanicでも当該idへエラー応答を返し、クライアントを待たせ続けない。
                         let v = match catch_unwind(AssertUnwindSafe(|| call(&*b, &params, &o))) {
@@ -437,7 +456,7 @@ pub fn run(backend: Arc<dyn Backend>) -> Result<()> {
                             Ok(Err((c, m))) => error(i, c, m),
                             Err(_) => error(i, -32603, "MCP request worker panicked"),
                         };
-                        write(&o, &v)
+                        write(&o, &v).inspect_err(|_| failed.store(true, Ordering::Release))
                     }));
                     return Ok(Value::Null);
                 }
@@ -505,7 +524,9 @@ fn build_tools() -> Value {
         #[cfg(target_os = "linux")]
         {
             let schema = &mut file_tool["inputSchema"];
-            let properties = schema["properties"].as_object_mut().expect("file tool properties");
+            let properties = schema["properties"]
+                .as_object_mut()
+                .expect("file tool properties");
             properties.remove("action");
             properties.remove("jobId");
             let schema = schema.as_object_mut().expect("file tool schema");
@@ -588,5 +609,110 @@ mod access_mode_tests {
         ] {
             assert!(!duplicate_access_mode(text), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    use std::{io::Read, sync::atomic::AtomicUsize, time::Duration};
+
+    // 削除の実行回数を数え、少し遅れて終わるbackend。
+    struct Counting(Arc<AtomicUsize>);
+    impl Backend for Counting {
+        fn execute(&self, _: &str, _: &Value, _: Option<Progress>) -> Result<Value> {
+            thread::sleep(Duration::from_millis(100));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"items":[]}))
+        }
+    }
+    // initializeの応答1行だけ書けて、以降は切断として失敗する出力。
+    struct Disconnecting {
+        lines: usize,
+        broken: Arc<AtomicBool>,
+    }
+    impl Write for Disconnecting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.lines >= 1 {
+                self.broken.store(true, Ordering::SeqCst);
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.lines += buf.iter().filter(|b| **b == b'\n').count();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    // 指定した行の前で、出力の切断が起きるまで待ってから渡す入力。
+    struct Gated {
+        lines: Vec<Vec<u8>>,
+        next: usize,
+        gate: usize,
+        broken: Arc<AtomicBool>,
+    }
+    impl Read for Gated {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(line) = self.lines.get(self.next) else {
+                return Ok(0);
+            };
+            if self.next == self.gate {
+                self.gate = usize::MAX;
+                while !self.broken.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // workerが失敗の印を立てるまでの僅かな間を待つ。
+                thread::sleep(Duration::from_millis(100));
+            }
+            let n = line.len().min(buf.len());
+            buf[..n].copy_from_slice(&line[..n]);
+            self.lines[self.next].drain(..n);
+            if self.lines[self.next].is_empty() {
+                self.next += 1;
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn delete_after_a_failed_worker_write_is_not_executed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broken = Arc::new(AtomicBool::new(false));
+        let delete = |id: u32| {
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"delete_files","arguments":{"paths":[format!("C:\\a\\{id}")]}}})
+            )
+            .into_bytes()
+        };
+        let lines = vec![
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})
+            )
+            .into_bytes(),
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n".to_vec(),
+            delete(1),
+            delete(2),
+        ];
+        let input = Gated {
+            lines,
+            next: 0,
+            gate: 3,
+            broken: broken.clone(),
+        };
+        let output: Output = Arc::new(Mutex::new(Disconnecting {
+            lines: 0,
+            broken: broken.clone(),
+        }));
+        let mut reader = BoundedInput::new(input);
+        let result = serve(
+            Arc::new(Counting(calls.clone())),
+            move || reader.read_line(),
+            output,
+        );
+        assert!(result.is_err());
+        // 起動済みの削除は完了し、切断後に届いた削除は起動しない。
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
