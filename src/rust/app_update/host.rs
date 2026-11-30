@@ -321,15 +321,25 @@ pub fn rewrite_file(path: &Path, kind: Kind, mapping: &Mapping, timestamp: &str)
     }
     let backup = backup_path(path, timestamp);
     // バックアップは新規作成のみ（既存を上書きしない）。作れなければ書き換えない。
-    let backed_up = fs::OpenOptions::new()
+    // 同名のバックアップが既にある（同じ秒に別プロセスが作った）ときは、それを消さずに今回を見送る。
+    // skipped は needsRetry として次の起動・`setup repair` で再試行される。
+    let mut file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&backup)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes));
-    if let Err(error) = backed_up {
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return FileResult::new(path, "skipped").with_reason(format!("backup failed: {error}"));
+        }
+    };
+    if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
+        drop(file);
+        // 自分が作成に成功したバックアップだけを後片付けする。
         let _ = fs::remove_file(&backup);
         return FileResult::new(path, "skipped").with_reason(format!("backup failed: {error}"));
     }
+    drop(file);
     if let Err(error) = super::atomic_write(path, rewritten.as_bytes()) {
         return FileResult::new(path, "skipped").with_reason(format!("write failed: {error}"));
     }
@@ -808,6 +818,22 @@ mod tests {
         assert!(report.files.is_empty());
         assert_eq!(fs::read(claude.join("settings.json")).unwrap(), before);
         assert!(!claude.join(".settings.json.prunlet-backup-t").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_backup_with_the_same_name_is_kept_and_the_file_is_not_rewritten() {
+        let dir = scratch();
+        let target = dir.join("settings.md");
+        let original = format!("{OLD_BIN}\\prunlet.exe\n");
+        fs::write(&target, &original).unwrap();
+        // 同じ秒に別プロセスが作ったバックアップ。
+        let backup = dir.join(".settings.md.prunlet-backup-t");
+        fs::write(&backup, b"other process backup").unwrap();
+        let result = rewrite_file(&target, Kind::Text, &mapping(), "t");
+        assert_eq!(result.status, "skipped", "{result:?}");
+        assert_eq!(fs::read(&backup).unwrap(), b"other process backup");
+        assert_eq!(fs::read_to_string(&target).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
     }
 
