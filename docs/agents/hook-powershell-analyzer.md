@@ -11,9 +11,9 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 ## 常駐（client.rs・peer.rs）
 
 - ユーザー限定のパイプ`prunlet-psast-<SID>-<hash>`へ1行送って1行受ける。常駐がなければCREATE_NO_WINDOWだけで切り離して起動し、標準入出力は継承しない（フックのstdoutが閉じなくなるため）。作業フォルダーは固定（Windowsはシステムフォルダー、Unixは`/`）。
-- 接続ごとにサーバーのユーザーSID（Unixは相手のuid）が自分と一致するか確かめ、違えば`S11`。同じユーザーの偽サーバーは防げないが、`pwsh -File`は元々検査しないため新たな抜け道ではない（本人の判断）。
-- Unixでは、idle終了で残ったソケット（`ECONNREFUSED`）を未起動として扱い、再起動する（新しいpwshの.NETが古いソケットを消してからbindする）。
-- 10分無要求で自己終了。1要求8秒（接続6・応答3）、入口の安全網9秒（POSIX解析と共通、Codexのフックの期限10秒より短くする）。pwshを起動できないときは接続を待たず即座に拒否する。pwshなし・期限切れ・不正応答は`S11`で、PowerShell解析が要る入力だけを拒否する。
+- 接続ごとにサーバーのユーザーSID（Unixはuid）を照合し、違えば`S11`。同じユーザーの偽サーバーは`pwsh -File`と同じく対象外（本人の判断）。
+- Unixでは残ったソケット（`ECONNREFUSED`）を未起動として扱い、再起動する。
+- 10分無要求で自己終了。1要求8秒（接続6・応答3）、入口の安全網9秒（Codexの期限10秒未満）。pwshなし・期限切れ・不正応答は`S11`で、PowerShell解析が要る入力だけを拒否する（起動できなければ即座に）。
 
 ## 規則表
 
@@ -23,8 +23,8 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 | S2 | 削除語（別名を含む）、`Remove-WmiObject`・`Remove-CimInstance`・`Clear-Item` |
 | S3・S4 | `iex`（拒否文は`P7`）、動的なコマンド名（`P6`） |
 | S5 | 危険なメソッド（`Delete*`・`InvokeScript`・`AddScript`・`AddCommand`・`NewScriptBlock`・`GetMethod(s)`・`InvokeMember`など）。`ForEach-Object -MemberName`・`.ForEach()`・`Invoke-CimMethod -MethodName`など名前を文字列で渡す経路も同じ検査。`${alias:x}=`・`${function:x}=`も拒否 |
-| S7 | 固定形でない`-Verb`付き`Start-Process`（[許可リスト](#許可リストによる昇格)の登録先だけ例外） |
-| E1 | 本人がHKLMに登録した実行ファイルだけの昇格起動。S7の拒否だけを外す（[許可リスト](#許可リストによる昇格)）。入れ子のpwshは`-NoProfile`付きのときだけ |
+| S7 | 固定形でない`-Verb`付き`Start-Process` |
+| E1 | [許可リスト](#許可リストによる昇格)の登録先だけS7を外す |
 | S8 | `$PSDefaultParameterValues`の設定 |
 | S9 | 動的部分が二重引用の中だけなら、最後の`/`・`\`より後ろを実行名として判定 |
 | S11 | 解析器が使えない |
@@ -35,10 +35,9 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 本人決定（a）により静的な形だけを拒否する。行idは`rules.json`の`alias_path_*`。
 
 - `Set-Alias`・`New-Alias`・`Import-Alias`（`sal`・`nal`・`ipal`、モジュール修飾を含む）は無条件で拒否。
-- `alias:`・`function:`のパスを、読み取り系（`DRIVE_READERS`）以外のコマンドが静的な引数に取れば拒否。
-- `New-Item`・`Set-Item`は、動的な語と削除語・`iex`の静的な語が併存すれば拒否（誤拒否を許容）。`New-PSDrive`は静的な`-PSProvider`がAlias・Function なら拒否。
-- コロン形（`-Path:alias:\q`）は「パラメーター語＋値」の2語として読む。
-- 既知の限界: 動的な値・パス・パイプ・splat、コロン形の配列、移動を経由した相対パス、`Set-Content`経由、`Rename-Item`・`Copy-Item`・`Move-Item`の動的な引数。この経路に個別の修正を重ねない。
+- `alias:`・`function:`のパスを読み取り系（`DRIVE_READERS`）以外が静的な引数に取れば拒否（コロン形`-Path:alias:\q`は2語として読む）。
+- `New-Item`・`Set-Item`は動的な語と削除語・`iex`が併存すれば拒否。`New-PSDrive`は`-PSProvider`がAlias・Functionなら拒否。
+- 動的な値・パイプ・splat・相対パス・`Set-Content`などは既知の限界で、個別の修正を重ねない。
 
 ## 管理者起動の固定形
 
@@ -46,12 +45,11 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 
 ## 許可リストによる昇格
 
-S7の例外。本人が管理者のPowerShellで`HKLM\SOFTWARE\Prunlet\Hook`の値`ElevatedExecutables`（REG_MULTI_SZ、1行1絶対パス）へ登録した実行ファイルだけを、固定形以外でも`-Verb RunAs`で起動できる。Claudeが書けない場所であることが要件なので、`config.json`には置かず、書き込み用のCLIも作らない。読めない・不正な値は空（拒否側）。登録手順・パスの字句規則・無効にする名前・許可形・残るリスクは[連携手順](../integration.md#hookの検査範囲)に置き、ここへ複製しない。
+本人が管理者権限で`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`（REG_MULTI_SZ、1行1絶対パス）へ登録した実行ファイルだけ、`-Verb RunAs`で起動できる。Claudeが書けない場所が要件なので`config.json`にもCLIにも置かない。読めない値は空（拒否側）。字句規則・無効にする名前・許可形・残るリスクは[連携手順](../integration.md#hookの検査範囲)が正本。
 
-- 照合は正規化なしの字句検査と、ASCII大小無視の完全一致。字句規則に外れる登録行と、任意ドライブの`Windows`配下・`--cli-executable`と同じパス・`prunlet`で始まる名前・インタープリター・シェル・LOLBinの登録行は無効として読み飛ばす。
-- 許可形は`Start-Process`・`saps`・`start`の静的な`-FilePath`（または位置引数1つ）と`-Verb RunAs`、任意の`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`だけ。それ以外の引数・重複は固定形にも許可形にもしない。
-- 一致しても外すのはS7だけで、他の検査（S2・S5・G1など）は続ける。BashとCMDからのpwshのネストも同じ判定を通るが、`-NoProfile`が無い入れ子ではE1の許可リストを空にする（`Ctx.noprofile`→`PsRequest.elevation`）。
-- 行群は`rules.json`の`elev_allow_*`・`elev_deny_*`（[規則表](hook-rules-table.md)）。
+- 照合は正規化なし・ASCII大小無視の完全一致。
+- 外すのはS7だけで、S2・S5・G1などは続ける。`-NoProfile`の無い入れ子pwshでは許可リストを空にする（`Ctx.noprofile`→`PsRequest.elevation`）。
+- 行群は`rules.json`の`elev_allow_*`・`elev_deny_*`。
 
 ## 入口
 
