@@ -42,7 +42,7 @@ prunlet.exe --config config.json delete [--recursive] --paths-file C:\work\delet
 
 Use absolute paths. `--paths-file` is a UTF-8 JSON array (`["C:\\work\\a.txt"]`); limits are 1024 entries/4 MiB on Windows, 256/1 MiB on Mac and Linux, 256 for MCP, and larger requests are refused whole. Non-empty folders need `--recursive`; wildcards and network paths are unsupported.
 
-Each result item has a `status` (`recycled`, `permanently_deleted`, `would_*`, `already_absent`, `failed`, `ambiguous`). `failed` and `ambiguous` are not success: check the original and the Trash, and do not resend. Restore `recycled` items from the OS trash; Prunlet has no file restore command. For files in use on Windows, `delete-queue`, `delete-queue-status <job-id>` and `delete-queue-cancel <job-id>` wait for them.
+Each result item has a `status` (`recycled`, `permanently_deleted`, `would_*`, `already_absent`, `failed`, `ambiguous`). `failed` and `ambiguous` are not success: check the original and the Trash, and do not resend. Restore `recycled` items from the OS trash; Prunlet has no file restore command. Files in use are not waited for: a sharing violation is reported as `failed` and is not resent automatically.
 
 ## Registry deletion (Windows)
 

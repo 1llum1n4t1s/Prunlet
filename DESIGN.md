@@ -10,19 +10,19 @@ Prunletは、AIエージェントに許可されたファイル・フォルダ�
 
 ## フックのshell解析境界
 
-shell規則の選択、リダイレクト、ヒアドキュメント、CMD・PowerShellの扱いと検査不能時の拒否。[詳細](docs/design/hook-shell-parsing.md)
+入口T1〜T8（系統は1つだけ。Bashツールはbash・sh・zshと同じPOSIX、pwsh・powershellとPowerShellツールはPowerShell、cmdはCMD、shell未指定はWindowsでPowerShell・他でPOSIX、未知の名前はWindowsでCMD・他でPOSIX）、POSIXの型付きAST（`brush-parser`）・PowerShellの常駐pwsh Parser・CMDの許可制による3系統の検査、規則表`rules.json`、検査不能時の拒否、prunletの信頼パス。[詳細](docs/design/hook-shell-parsing.md)
 
 ## 削除と復元のデータフロー
 
-Windowsの検証・ゴミ箱移動・限定的な永久削除、結果DTO、件数上限、並列・診断。[詳細](docs/design/file-deletion-dataflow.md)
+Windowsの検証・ゴミ箱移動・限定的な永久削除、結果DTO、件数上限、並列・診断。判断は`files::decide`の純粋関数（観測→判断→実行）に集約し、テストの障害注入は`Probe`で行う。永久削除の木は2パス（パス1で相対openにより前順に捕捉・保持、パス2で後順に空確認と固定handle削除）で消す。失敗の診断はRestart Managerだけに絞る。独自のゴミ箱（退避フォルダー）は作らない。[詳細](docs/design/file-deletion-dataflow.md)
 
-## 明示的な削除待機キュー
+## 廃止した待機キュー
 
-使用中の対象を待つ明示ジョブ（メモリーのみ、最大8 worker、取消は`pending`のみ）。[詳細](docs/design/delete-wait-queue.md)
+使用中の対象を待つ明示ジョブ（CLIの`delete-queue`系・MCPの`action`・`jobId`・macOSのMach IPC常駐worker）とハードリンク保護は廃止した。使用中の対象は待たず、通常の削除が結果を返す。[詳細](docs/design/delete-wait-queue.md)
 
 ## macOSのファイル削除
 
-FD固定とTrash照合による同期削除と、Mach IPCの待機キュー。[詳細](docs/design/macos-file-deletion.md)
+FD固定とTrash照合による同期削除。[詳細](docs/design/macos-file-deletion.md)
 
 ## Linuxのファイル削除
 

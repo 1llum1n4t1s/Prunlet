@@ -13,7 +13,7 @@
 
 - Windowsのファイル・フォルダー削除、sandbox・管理者起動を変更する前に[windows-file-deletion.md](docs/agents/windows-file-deletion.md)を読む。
 - レジストリ削除・保護アクセス・保持制御を変更する前に[registry-deletion.md](docs/agents/registry-deletion.md)を読む。
-- 並列削除・削除待機キューを変更する前に[delete-concurrency-queue.md](docs/agents/delete-concurrency-queue.md)を読む。
+- 並列削除を変更する前に[delete-concurrency.md](docs/agents/delete-concurrency.md)を読む（待機キューは廃止済み）。
 - 旧ファイルデータの`migrate`を変更する前に[legacy-file-migration.md](docs/agents/legacy-file-migration.md)を読む。
 - macOS・Linuxの削除実装を変更する前に[macos-linux-implementation.md](docs/agents/macos-linux-implementation.md)を読む。
 - Windowsのビルド・検証スクリプトを実行・変更する前に[windows-build-verification.md](docs/agents/windows-build-verification.md)を読む。
@@ -22,8 +22,8 @@
 - インストーラー・起動時自動更新・CI・依存更新を変更する前に[install-update-ci.md](docs/agents/install-update-ci.md)を読む。
 - 削除要求の件数上限を変更する前に[delete-input-limits.md](docs/agents/delete-input-limits.md)を読む。
 - Windowsの固定handleによる削除・失敗診断を変更する前に[windows-fixed-deletion.md](docs/agents/windows-fixed-deletion.md)を読む。
-- フックの字句解析を変更する前に[hook-posix-lexing.md](docs/agents/hook-posix-lexing.md)、リダイレクト・ヒアドキュメントの解析を変更する前に[hook-redirect-heredoc.md](docs/agents/hook-redirect-heredoc.md)を読む。
-- フックのCMD規則（cmd.exeが読み直す文字列・`start`・`for /f`の検査）を変更する前に[hook-cmd-rules.md](docs/agents/hook-cmd-rules.md)を読む。規則IDはその表・実装コメント・テストで揃える。
+- フックのPOSIX解析（`brush-parser`のAST・判定表・ラッパー・ssh）を変更する前に[hook-posix-parsing.md](docs/agents/hook-posix-parsing.md)、PowerShell解析（常駐pwsh・Parser）を変更する前に[hook-powershell-analyzer.md](docs/agents/hook-powershell-analyzer.md)を読む。
+- フックのCMD規則（許可制の`cmd.rs`）を変更する前に[hook-cmd-rules.md](docs/agents/hook-cmd-rules.md)、規則表`rules.json`・生成テスト・`Verify-HookParsing.ps1`を変更する前に[hook-rules-table.md](docs/agents/hook-rules-table.md)を読む。規則IDはその表・実装コメント・テストで揃える。
 - レジストリのリンク・Classes aliasの判定を変更する前に[registry-link-alias-guard.md](docs/agents/registry-link-alias-guard.md)、記録の公開・整理を変更する前に[registry-snapshot-publication.md](docs/agents/registry-snapshot-publication.md)を読む。
 - 起動時更新のstage・cacheを変更する前に[startup-update-cache.md](docs/agents/startup-update-cache.md)、更新タスクと導入mutexを変更する前に[update-task-install-mutex.md](docs/agents/update-task-install-mutex.md)を読む。
 - 削除機能の検証スクリプトは[windows-core-verification-scripts.md](docs/agents/windows-core-verification-scripts.md)、導入・更新・配信の検証は[windows-install-update-verification.md](docs/agents/windows-install-update-verification.md)に従う。

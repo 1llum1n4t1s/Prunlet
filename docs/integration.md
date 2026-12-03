@@ -12,7 +12,7 @@ PrunletはWindows向けCLIとstdio MCPを同じexeで提供します。Codexの`
 
 `-RegisterCodex -RegisterAgentInstructions`を明示すると、Codex homeの`PRUNLET.md`を配置し、共通`AGENTS.md`の先頭へ管理マーカー付きの参照と、配置済みexe・設定の絶対パスを追加します。各リポジトリへの記載は不要です。ファイル・フォルダー削除では最初から`cmd.exe`・`login: false`のPrunlet CLIを使います。空白・Unicode・多数・長い対象パスは`--paths-file`で渡します。exe・設定のパス自体をCMDで安全に表現できない場合は、実行前に同じCoreのMCPを選びます。拒否された削除を別shellやPrunletへ付け替えて再試行しません。
 
-1回に渡せる件数は、Windowsの同期`delete`・`delete --dry-run`が1024件・`--paths-file`4 MiB、macOS・Linuxの同期が`--paths-file`で256件・1 MiB（`-- <paths>`はCoreの4096件まで）、MCPの`delete_files`と`delete-queue`が256件です。上限を超えた要求は何も変更せず全体が拒否され、エラーが「ポリシー拒否ではない入力上限」であることと分割方法を示します。エージェントへの分割手順（同じ一時フォルダーへ分けた配列ファイルを置く、フォルダー全体が許可されている場合だけ親を`--recursive`で1件渡す、実行後の`failed`・`ambiguous`は再送しない）は共通指示`PRUNLET.md`に置いており、ここでは複製しません。上限の根拠は[削除と復元のデータフロー](../DESIGN.md#削除と復元のデータフロー)を参照してください。
+1回に渡せる件数は、Windowsの同期`delete`・`delete --dry-run`が1024件・`--paths-file`4 MiB、macOS・Linuxの同期が`--paths-file`で256件・1 MiB（`-- <paths>`はCoreの4096件まで）、MCPの`delete_files`が256件です。上限を超えた要求は何も変更せず全体が拒否され、エラーが「ポリシー拒否ではない入力上限」であることと分割方法を示します。エージェントへの分割手順（同じ一時フォルダーへ分けた配列ファイルを置く、フォルダー全体が許可されている場合だけ親を`--recursive`で1件渡す、実行後の`failed`・`ambiguous`は再送しない）は共通指示`PRUNLET.md`に置いており、ここでは複製しません。上限の根拠は[削除と復元のデータフロー](../DESIGN.md#削除と復元のデータフロー)を参照してください。
 
 この登録は共通AGENTSの専用ブロックを変更するため明示オプションにしています。旧ファイル専用CLIブロックと旧MCP優先ブロックは既知の正確な内容とguideのハッシュを照合して移行します。既存本文を保持し、重複・不完全な管理マーカーや利用者が編集した指示を検出した場合は自動更新を拒否します。更新時に登録が途中で失敗した場合は、MCP・hookに加えてAGENTSと専用指示も復旧対象になります。
 
@@ -58,37 +58,25 @@ Windowsの管理者権限が必要な場合は、実削除前に実トークン�
 
 ## 使用中のファイルと同時実行
 
-再帰永久削除では、列挙した子のFile ID・属性を実体のハンドルと照合し、そのハンドルから取得した時刻を変更検知の基準にします。NTFSのハードリンクでは列挙情報に古い時刻が残るため、列挙時刻だけの差を変更とは判定しません。照合失敗時は、失敗した子の絶対パスと、列挙・捕捉時の基準・実測の識別情報と時刻を`error`へ返します。
+再帰永久削除は2パスで行います。パス1で、根だけをパスで開き、以降の子は親のhandleからの相対openで前順に捕捉して全handleを保持します。パス2で、後順に空であることと即時削除設定を再照合し、固定したhandleで削除します。ジャンクション・シンボリックリンクはリンク自体を消し、中へは降りません。未対応のreparse tagは`Unsupported reparse point`として拒否します。時刻による変更検知は行いません。多重リンクのファイルも通常どおり削除し、ほかの別名は消しません。照合に失敗した場合は、失敗した子の絶対パスと識別情報を`error`へ返します。
 
 共通排他が必要な操作は`maintenance.lock`が解放されるまで待ち、取得後に続行します。この固定ロックは操作記録ではなく、競合解消のために削除しません。60秒を超える待機でも、時間だけを理由に失敗せず、待機中は元対象と復元データを保全します。保持プロセスが終了するとOSがロックを解放します。
 
 1秒以上の待機はstderrへ経過時間を出し、以後5秒おきと取得時に通知します。CLIのstdoutは最終JSON専用です。MCPの`tools/call`に`params._meta.progressToken`を指定すると`notifications/progress`で受け取れます。最終応答後は通知を送りません。
 
-独立したファイル対象はprocess共通のworker上限内で処理します。同一対象・親子の競合と、同じ要求内で共有するハードリンクの固定削除は排他します。別の要求やprocessに含まれる別名は、この要求内のFile ID排他の対象ではありません。MCP要求の並行数とfile worker数を区別し、registry privilege変更をfile workerと並行させません。
+独立したファイル対象はprocess共通のworker上限内で処理します。同一対象・親子の競合は排他します。MCP要求の並行数とfile worker数を区別し、registry privilege変更をfile workerと並行させません。
 
 使用中のDLLやファイルはWindowsが移動を拒否する場合があります。Prunletはコピー・属性やACLの変更・利用プロセスの終了で拒否を回避しません。失敗や不明状態は元対象とゴミ箱を確認してください。
 
-ファイル削除の失敗はCLI/MCPの`error`に対象パス・HRESULT・取得できたWin32エラー番号を含めます。Win32エラーから導出するHRESULTはその由来も明記し、APIが返したHRESULTと区別します。共有・ロック違反と削除元へのアクセス拒否では、通常ファイルのRestart Manager照会とプロセスのロード済みモジュール照会で、観測できた保持元のPID・名前・ファイルパスも返します。read-onlyのロード中DLLもアクセス拒否になる場合がありますが、拒否そのものは保持元や原因の証拠ではありません。診断は失敗後の現在値であり、権限不足・プロセス終了・時間や件数の上限により全保持元を特定できるとは限りません。ディレクトリ配下のファイルハンドルは列挙せず、リンク先も走査しません。特定できない場合はその旨を返し、診断によって削除状態の変更・自動再試行・プロセス停止は行いません。
+ファイル削除の失敗はCLI/MCPの`error`に対象パス・HRESULT・取得できたWin32エラー番号を含めます。Win32エラーから導出するHRESULTはその由来も明記し、APIが返したHRESULTと区別します。共有・ロック違反と削除元へのアクセス拒否では、Restart Managerの照会で、観測できた保持元のPID・名前を`Lock diagnostics observed: PID n (name), ...`の形で返します。保持元が特定できない場合は`Lock diagnostics: no current Restart Manager file user was identified.`、照会できない場合は`Lock diagnostics unavailable ({reason}); ...`です。プロセスの走査・起動元・ロード済みモジュールの診断は1.0.60で廃止しました。拒否そのものは保持元や原因の証拠ではありません。診断は失敗後の現在値であり、権限不足・プロセス終了・時間や件数の上限により全保持元を特定できるとは限りません。ディレクトリ配下のファイルハンドルは列挙せず、リンク先も走査しません。特定できない場合はその旨を返し、診断によって削除状態の変更・自動再試行・プロセス停止は行いません。
 
 永久削除の要求が受理された後、削除用ハンドルを解放しても名前の状態を確認できなかった場合は、確認できなかった項目と到達段階を`error`に示し、`ambiguous`で停止します。Win32エラー5はアクセス権の制限だけでなく、別のハンドルが残っていて削除待ちの場合にも返るため、番号だけでは原因を断定できません。削除の完了や復元可能性を推測せず、元の場所とWindowsのゴミ箱を確認してください。
 
 Cargoのビルド出力と一時領域は指定した外部ビルド領域へ隔離します。用途を終えた領域の保持・清掃は[検証手順](verification.md#検証後の保持と清掃)に従います。
 
-## 明示的な削除待機キュー
+## 使用中のファイル（待機キューの廃止）
 
-通常の`delete`は共有違反を自動再送しません。使用中の対象を削除前に待機させる場合だけ、`delete-queue [--recursive] -- <絶対パス> [...]`または`delete-queue [--recursive] --paths-file <絶対JSONパス>`へ明示的に登録します。CLIのshell・設定・権限の境界は通常の削除と同じです。拒否された削除や`ambiguous`の再試行先には使いません。
-
-登録応答で受け取ったジョブIDを`delete-queue-status <job-id>`へ渡して状態を確認し、待機を取り消す場合は`delete-queue-cancel <job-id>`を使います。登録成功だけで削除完了とは判定しません。取消は`pending`の間だけ受理し、削除開始後は取り消せません。
-
-応答は`jobId`・`status`・`result`・`error`・`waitReason`・`workerProcessId`・`maxWaitSeconds`・`retentionSeconds`・`expiresUtc`です。`status`は`pending`（待機中）・`running`（削除の準備・実行中）・`completed`・`failed`・`ambiguous`・`cancelled`・`unavailable`です。共有違反を検知した後の`pending`では、`waitReason`に待機理由と対象を返します。受付直後は検査前のため空の場合があります。削除結果がある場合は`result`内の通常の`FileDeleteResult`を確認し、`failed`・`ambiguous`を成功扱いしません。照会不能・終了・保持期限切れは`unavailable`となり、結果不明として再送を止めます。
-
-MCPは5ツールを維持し、既存の`delete_files`に`action: "enqueue"`で登録、`action: "status"`または`"cancel"`と`jobId`で照会・取消を行います。通常の同期削除は従来の入力で利用できます。
-
-同じexeからジョブ専用の一時workerを起動し、ユーザー限定IPCで要求を受け、ジョブと照合情報をメモリーだけに保持します。同じユーザーSID・Windowsセッションで最大8 worker（完了後の保持中を含む）です。1要求1〜256パス（同期`delete`の1024件とは別の上限）、親を含む実体照合対象は全体で最大4096項目、IPC入力は最大1 MiBです。対象・親・再帰対象の子の実体を削除前に確認し、事前検査の共有・ロック違反（Win32 32/33）だけを1秒間隔で待機します。待機期限はなく、`maxWaitSeconds`は`null`です。待機中に対象が差し替えられたり再帰範囲が変わったりした場合は中止します。削除開始後の失敗や不明な結果からは再送しません。
-
-最終状態の`completed`・`failed`・`ambiguous`・`cancelled`は1時間保持し、`retentionSeconds`は3600、保持期限を`expiresUtc`で返します。受付済みジョブは呼出元の標準入出力が切れても継続します。初期の受付応答を確認できない場合も、呼出元から同じ削除を再送しないでください。
-
-ジョブIDはファイルの操作記録・復元用IDではなく、`operations`や`list_operations`へ載りません。OSやworkerの消失、通信切断によって結果が分からない場合も自動再送せず、元対象とWindowsのゴミ箱を確認します。ディスクへのキュー保存や再起動後の再開は行いません。
+通常の`delete`は共有・ロック違反を自動再送せず、`failed`として返します。1.0.60で、使用中の対象を待機させるCLIの`delete-queue`・`delete-queue-status`・`delete-queue-cancel`と、MCPの`delete_files`の`action`・`jobId`引数、macOSの待機キューを廃止しました。廃止したCLIコマンドは全OSで明示エラー（終了コード1）、MCPの`action`・`jobId`は`-32602`で拒否します。使用中の理由は`error`の診断（Restart Managerが示した保持元）で確認し、保持元が解放されたことを確かめてから、元対象を確認したうえで改めて依頼します。結果が分からない場合は、元対象とWindowsのゴミ箱を確認し、自動再送しません。
 
 ## 登録
 
@@ -115,25 +103,25 @@ MCP登録の実行内容は次のとおりです。
 
 ## hookの検査範囲
 
-対応するtool名は`Bash`、`exec_command`、`functions.exec_command`です。入力は`tool_input.command`または`tool_input.cmd`を読みます。対象外toolや削除候補のないshell入力にはexe単体で`{}`を返します。認識した直接ファイル削除は理由とPrunlet CLI手順を付けて拒否し、入力の自動置換を行いません。
+対応するtool名は`Bash`、`exec_command`、`functions.exec_command`、PowerShellツールです。入力は`tool_input.command`または`tool_input.cmd`を読みます。対象外toolにはexe単体で`{}`を返し、検査できない入力は拒否します。解釈の系統は入口で1つだけ決めます。`Bash`ツールはPOSIX、PowerShellツールはPowerShellで、`exec_command`系は`shell`の名前で決めます（入口の規則T1〜T8は[DESIGN.md](../DESIGN.md#フックのshell解析境界)）。認識した直接ファイル削除は理由とPrunlet CLI手順を付けて拒否し、入力の自動置換を行いません。PowerShellは常駐するpwshの公式Parserで構文木を読みます。pwshが無いときは、PowerShellの解析が要る入力だけを拒否します。
 
-`exec_command`系で`tool_input.shell`が`pwsh`・`powershell`・`cmd`（`.exe`や絶対パスを含む）と明示された場合は、その文字列規則を使います。`Bash`への追加property、shell未指定・未知・`bash`等の指定だけでは実行器を推測せず、複数の規則で安全側に検査します。Windowsのホストには未知shellをCMDで実行するものがあるためです。
+`exec_command`系の`tool_input.shell`は、Codexの`detect_shell_type`と同じ照合（大文字と小文字を区別し、完全一致のあとに場所と拡張子を外した名前で再照合）で系統に引きます。`pwsh`・`powershell`はPowerShell、`cmd`はCMD、`bash`・`sh`・`zsh`はPOSIXです。ただしWindowsでは、Codexと同じくフックのプロセスのPATH（PATHEXTつき）と退避先（`/bin/bash`・`/usr/bin/bash`・`/bin/sh`・`/bin/zsh`）からその実行ファイルを探し、見つからなければCodexがcmd.exeで実行するためCMDで読みます（Windows以外は探しません）。未指定はWindowsではPowerShell、それ以外ではPOSIX、未知の名前はWindowsではCMD、それ以外ではPOSIXです。複数の系統で重ねて読むことはなく、構文エラーはどの系統でも拒否します。名前でシェルと分かる位置（`bash`・`pwsh`・`cmd`など）は、コマンドの引数のどの位置にあっても、そのシェルの系統で検査します。shell未指定の扱いに伴う限界は[検出保証の範囲外](#検出保証の範囲外)に書いています。
 
-cmd.exeに文字列を読み直させる入り口は許可制で、単純な形だけを通します（配置済みのPrunlet CLIにも特別な通過規則はありません）。入れ子の本文は、引用の内外を問わず`&`・`|`を含む形（`2>&1`は通ります）と、`"`が奇数個の形を、削除と無関係でも拒否します。対象は、`cmd /c`・`/k`・`/r`の本文、Git Bashやpwshが組み立てるcmd.exeのコマンド行、`for /f`のコマンド集合（`'…'`・`` `…` ``）、`.bat`・`.cmd`の直接実行、PowerShellの`Start-Process cmd`、`forfiles /c`、本文switchのない`cmd`（`echo ver | cmd`・`cmd < x.txt`）です。単純な形は、`^`・`%`・`!`・改行を含まず、引用の外に`( ) ; { } | &`を含まない本文です（`2>&1`は通ります）。それ以外は、削除と無関係でも拒否されます。最上位のCMD入力とshell未指定の入力は、`del.`・`rd[`のような名前の直結、`^`・CR・U+180Eの混入、`%COMSPEC% /c del x`のような動的な実行名、`start`の許可リストなど、字句の規則で検査します。
+CMD（`cmd /c`・`/k`・`/r`の本文、`shell=cmd`の入力、`forfiles /c`、`.bat`・`.cmd`の引数）は、字句解析を持たない許可制で読みます。本文を`&`・`|`・`(`・`)`・改行で文に分け、削除語（`del`・`erase`・`rd`・`rmdir`と削除コマンド名の表）が語として現れたら拒否し、cmd.exeが読み直して語を作れる`^`・`%`・`!`を含む本文も、削除と無関係でも拒否します。動的な部分（`$X`など）を含む`cmd`の本文も拒否します。先頭語がフックの`--cli-executable`と正規化後に一致する配置済みのPrunlet CLIは、`&`・`|`で連結しない限り許可します。規則C1〜C7の詳細は[フックのCMD規則](agents/hook-cmd-rules.md)です。
 
 次のように書き換えてください。
 
-- Windowsの操作はPowerShell（PowerShellツール、または`exec_command`の`shell=pwsh`）で直接書き、`cmd /c`を経由しません。`cmd //c "cd /d C:\x && dir"`や`cmd /c "echo %PATH%"`のように`&&`・`|`・`%`を含む本文は拒否されます。
-- Prunlet CLIはcmdを経由せず、PowerShellから`& '<prunlet.exe>' --config '<config>' delete --paths-file <json>`と直接起動します。導入先のパスに`( ) ; { } &`・`"`があると（空白だけでは拒否されません）、cmdを経由した呼び出し（`cmd.exe //d //c "<prunlet.exe> --config <config> delete …"`など）は拒否されます。その場合は、PowerShellから直接起動してください。
-- `for /f`のコマンド集合（`'…'`）は、ファイルの中身を読む`for /f %i in (list.txt) do …`か、PowerShellの`ForEach-Object`に書き換えます。入力のどこかに`for`と`/f`（英数字・`_`・`.`・`-`の直後でないもの。引用を含む語では位置を問わない）と`'`か`` ` ``がそろうと、`for /f`でなくても拒否されます（`echo for & echo /f it's`・`echo "for" & dir /f & echo 'a'`など）。`Start-Process cmd\`のように末尾の`\`・`/`・`.`・空白を落とすと`cmd`・`.bat`になる起動先も拒否します。Git Bashの`start "" "https://x/?a=1&b=2"`のように`&`などを含む値を`start`へ渡す形は拒否されるため、PowerShellの`Start-Process`（`cmd`・`.bat`以外）で開きます。`.bat`は、引数に`% ! ^ & |`などを含めない形で起動します。
-- `set X=1 & echo %X%`のように同じ行で`set`と参照を書く形は通ります。実行名の位置の`%X%`（`call %COMSPEC% …`）は拒否されます。
-- Git Bashの`start //b x`は`//b`の読みを確定できないため拒否します。`cmd //c "start /b x"`と書いてください。
+- Windowsの操作はPowerShell（PowerShellツール、または`exec_command`の`shell=pwsh`）で直接書き、`cmd /c`を経由しません。`cmd /c "echo %PATH%"`のように`%`・`!`・`^`を含む本文は、削除と無関係でも拒否されます。
+- Prunlet CLIはcmdを経由せず、PowerShellから`& '<prunlet.exe>' --config '<config>' delete --paths-file <json>`と直接起動します。cmdを経由する呼び出し（`cmd.exe //d //c "<prunlet.exe> --config <config> delete …"`など）も、本文の先頭語が`--cli-executable`と一致し、`&`・`|`で連結しなければ通ります。連結する場合や、`%`・`!`・`^`を含む引数が要る場合は、PowerShellから直接起動してください。
+- `if`・`for`・`call`・`start`に特別な規則はなく、文の中の削除語（C2）と、`cmd`・`pwsh`・`sh`・`forfiles`・`reg`・`Start-Process`など呼び出し先の本文の再検査で判定します。`for /f`のコマンド集合に削除語があれば拒否され、なければ通ります。`.bat`・`.cmd`は、引数に削除語を含めない形で起動します（C7）。
+- `set X=1 & echo %X%`のように、同じ入力の中で定義した変数でも、`%`・`!`を含む本文は拒否されます。値はPowerShellの変数に持たせます。
+- 管理者権限が要る起動は、[固定形](#sandboxとゴミ箱へのアクセス)の`Start-Process cmd -Verb RunAs`だけが通ります。それ以外の`-Verb`付き`Start-Process`は拒否されます（S7）。
 
-規則と例、許容する誤拒否の一覧は[フックのCMD規則](agents/hook-cmd-rules.md)にあります。
+拒否例・通過例と、許容する誤拒否の一覧は[フックの規則表](agents/hook-rules-table.md)（`rules.json`）にあります。
 
-`cmd`のwrapperは、Git Bash向けに`/`を重ねた`//d //c`、`/C`と同じ意味の`/R`、`/d/c`のような連結、`/cdel`のような直結本文も本文として検査します。本文switchより前の未知のswitchや引数、5段以上の静的wrapperの入れ子は、検査できないため拒否します。CMD規則では括弧なしの`for ... do <command>`・`... else <command>`の後続を、PowerShell規則では代入の右辺、`return`等の式、dot呼出し（`. <command>`）の後続をコマンドとして検査します。CMD規則では、cmd.exeが実行名を最初の`/` `,` `;` `=`で打ち切ることに合わせ、`rd/s`・`del,x`・`call,del`・`do,del`・`else=del`や、`if exist x,del y`のように`if`の条件へ引用外の`,`で直結した実行名も検査します。`=`での打切りはshellがcmdと明示された場合（`cmd /c`等の本文を含む）に限り、shell不明時は`rm=1`のようなPOSIX代入と区別するため、`=`の直後が`/`の形（`rd=/s`）だけを対象にします。実行名の位置のリダイレクトや`@`・`,`だけの語、`call`の連続（`call >nul del x`・`do >nul del %i`・`@ del x`・`call call del x`）、`start`が起動する内部コマンドとwrapper（`start "" /b del x`・`start cmd /c del x`）、`for /f`のコマンド集合（`('del x')`・usebackqの`` (`del x`) ``）、本文が`"`で始まる`cmd /c "del x" y`（cmd.exeは最初と最後の`"`を外して実行します）も検査します。ただしCMD規則の`start`は、子の`cmd /K`が`^`・`%`・`, ; =`などを読み直すため、単純な形だけを解析します。`start`から引用の外にある次の`&`・`|`・改行までを元の文字列から取り直し（フック独自の文境界`; ( ) { }`では切りません）、その文の引用の外に`^ % ! , ; = ( ) { } < >`があるもの、`start,`・`start;`のような直結、未知のswitch、引用が語の途中にあるタイトル・実行名（`"t"cmd`）、実行名より前の語（switch・switchの値・タイトル）にある引用の外の語頭以外の`/`（cmd.exeは語の途中の`/`でも区切るため、`start /dX/d Y del z`・`start /min/d`・`/D C:/w`。`\`で区切るか`/D "C:/w"`と引用すれば通ります）、値を取るswitchの値の語が`/`で始まる形（`start /D /D . del x`。cmd.exeは次のswitchとして読みます）、`start`の文の単独のCR（直後がLFでない`\r`）は検査不能として拒否します。実行名が`"`で始まる場合は、子の`cmd /K`が最初と最後の`"`を外して実行するため、外した形でも検査して検知すれば拒否します（`start "" "echo" a" & del "y`）。拒否の例は次のとおりです（`start ; /b del x`・`start , /b del x`・`start echo a ; A^&del y`）。引用の中の`, ; = ( )`は許し（`start "My App (x86)" "C:\Program Files (x86)\a.exe"`）、`%`・`!`・`^`は引用の中でも拒否します。URLに`=`を含む場合は引用してください（`start "" "https://example.com/?a=1"`）。引用文字列・ヒアストリング内のdataは従来どおり通過します。正規のPrunlet CLI呼出し（`cmd.exe /d /c "<prunlet.exe> --config <config> delete --paths-file <json>"`、Git Bashからの`//d //c`形、`call`付き）に特別な通過規則はなく、ほかの入れ子の本文と同じく、読み直される本文を検査して通します。入れ子の本文は、引用の内外を問わず`&`か`|`を含む（`2>&1`の形は除く）、または`"`の数が奇数のとき拒否します（粗い規則）。導入先のパスに`( ) ; { } &`・`"`があると（空白だけでは拒否されません）、cmdを経由した呼び出しは拒否されるため、PowerShellから直接起動してください。
+wrapper（`sh -c`・`pwsh -EncodedCommand`・`Start-Process`・`cmd /c`・ssh先のコマンド文字列など）は、中身を同じ規則で再検査します。検査できない形と、入れ子が深すぎる形（ラッパー4段・括弧64段）は拒否します。前置コマンド（`sudo`・`env`など）は実際のコマンドを再検査します。`setsid`・`doas`・`watch`・`parallel`・`sudo -s`などは本文を再検査し（動的な本文は拒否）、`su`・`runuser`・`sg`・`script`・`flock`は位置を見ない保守的な検査をかけます（動的な引数は拒否し、静的な引数は本文の候補としてPOSIXで検査します。`runuser -u 利用者 --`の後ろの動的な引数だけは通します）。表に無い未知のコマンドの`-c`はただのオプションで、値が動的なら検査せず、静的なら先頭の語だけを削除語と照合します（`wc -c "$f"`・`gcc -c "$src"`・`jq -c '.items[]'`は通ります）。`Set-Alias`・`New-Alias`・`sal`・`nal`は値にかかわらず拒否し、`alias:`・`function:`のパスを読み取り系以外のコマンドが引数に取る形も拒否します（G1）。読み解かない未知のコマンドは、引数に削除コマンド名と完全に一致する語（`/bin/rm`のようにパスのbasenameが一致する語を含む）があるとき拒否します（`find`・`grep`などの検索系の位置引数パターンは除く。規則G1）。ssh先のコマンド文字列に削除語があれば拒否します（規則H1）。個々の規則と例は`src/rust/protocol/hook/rules.json`にあり、[DESIGN.md](../DESIGN.md#フックのshell解析境界)と[フックのCMD規則](agents/hook-cmd-rules.md)に従います。内部の失敗や期限切れは拒否側に倒し、stdoutは常にJSON1行・終了コード0です。
 
-Codexの`exec_command`はフックへ`Bash`とコマンド文字列を渡し、実行shellを渡しません。`shell: "pwsh"`だけではPowerShellと別shellを区別できないため、そのままのヒアストリングは安全側に拒否されることがあります。SSHの存在や接続先の名前を使った削除の素通し例外は設けません。
+Codexの`exec_command`の`shell`は、上の表のとおり系統を決めます。PowerShellで読んだ入力が構文エラーなら拒否するため、別のshellの書き方（ヒアストリングなど）は安全側に拒否されることがあります。SSHの存在や接続先の名前を使った削除の素通し例外は設けません。
 
 Mac等へ送るシェルスクリプトを単引用ヒアストリングに入れた**ローカルPowerShellスクリプト全体**は、shellを起動せずにUTF-16LE Base64へ変換し、単独の`pwsh -NoProfile -EncodedCommand <base64>`として渡します。たとえばCodexのJavaScript実行環境では次の形です。`script`は実際に使うローカルPowerShellスクリプトへ置き換えます。
 
@@ -150,7 +138,7 @@ const result = await tools.exec_command({ cmd: `pwsh -NoProfile -EncodedCommand 
 text(result.output);
 ```
 
-先頭のASCIIコメントはGit Bashによる先頭スラッシュのパス変換を避けます。Base64は暗号化ではないため、秘密をコマンドやログへ埋め込まないでください。フックはこの単独・無引用の形式だけを厳密に復号し、PowerShellの文字列とローカルの直接削除を検査します。認識した省略形やwrapper、動的な引数、追加コマンド、不正なBase64・UTF-16は拒否します。復号本文では、`& 'C:\Program Files\Git\usr\bin\ssh.exe'`のような完全な単引用リテラルの実行名も検査します。同じ構文でのローカル削除、`reg`、別shellや`Start-Process`の呼び出しは拒否します。引用した`reg`は動的な動詞やネイティブ引数の解釈を保証できないため、照会も含めて従来どおり拒否します。SSHへの単引用文字列・単引用ヒアストリングの引数はデータとして扱い、その前後のローカルコマンドは引き続き検査します。未対応構文（展開文字列の`$()`、ブロックコメント、ハッシュ表、スマート引用符、Unicode escape、変数・式・部分引用を使う動的な実行名、末尾に空白やドットのある実行名など）は安全側に拒否します。shell不明の元コマンドをSSH名だけで許可する例外はありません。検出を保証しない範囲は[検出保証の範囲外](#検出保証の範囲外)にまとめています。
+先頭のASCIIコメントはGit Bashによる先頭スラッシュのパス変換を避けます。Base64は暗号化ではないため、秘密をコマンドやログへ埋め込まないでください。フックは`-EncodedCommand`の値（`-e`・`-ec`・`-enc`などの短縮、`/`・全角ダッシュ、`-EncodedCommand:<base64>`の直結を含む）を、どの経路のpwshでも復号し、他のPowerShell本文と同じ規則（常駐pwshのParserによる構文木）で検査します。値が動的な場合と、復号できないBase64は拒否します（P4）。復号本文の削除は拒否し、SSHへ渡す引数（ヒアストリングの変数を含む）は、リモートで解釈される系統を決められないため、削除語の字句検査で拒否します（H1）。上の例の`printf 'hello from Mac\n'`のように削除語を含まなければ通ります。shell不明の元コマンドをSSH名だけで許可する例外はありません。検出を保証しない範囲は[検出保証の範囲外](#検出保証の範囲外)にまとめています。
 
 登録するWindows hookコマンドは`<Systemのcmd.exe絶対パス> /d /c call "<prunlet-hook.exe>" --config "<config>" hook --cli-executable "<prunlet.exe>"`です。`prunlet-hook.exe`は`prunlet.exe`と同じexeを同じフォルダーへ別名で配置した入口で、ファイル名によりhook入口として動作し、この5引数の形（configと`--cli-executable`はどちらも絶対パス）だけを受理して、それ以外は理由付きで拒否します。`--cli-executable`の値は拒否時に案内するCLIの実行パスです。Codexは環境の既定シェルをフックへ引き継ぐため、CMDを明示して`call`をCMD内で実行します。登録パスにCMD再展開文字やPowerShellの展開文字（ドル記号・バッククォート）が含まれる場合は、書込み前に自動登録を拒否します。旧`--hook-script <script>`は互換引数として受理するだけで、PowerShell backendを起動しません。更新で配置済み旧backendを退役させる際は、製品バックアップを保全してCoreによるWindowsゴミ箱への削除を使います。
 
@@ -166,35 +154,31 @@ text(result.output);
 
 フックはstdoutにJSONだけを返し、診断はstderrへ出します。Codexの既存の承認・安全設定・他hookの判定を変更しません。
 
-レジストリ限定の素通し例外はありません。認識した`Remove-Item`・既定alias、`Remove-ItemProperty`・`rp`と`reg[.exe] delete`を拒否します。`reg query`や`echo`の引数にある無関係なコマンド文字列は通過します。既存のwrapper・escape検出を維持します。`{}`は実行許可ではなく、他hookとホストの承認へ判断を委ねる応答です。
+レジストリ限定の素通し例外はありません。認識した`Remove-Item`・既定alias、`Remove-ItemProperty`・`rp`と`reg[.exe] delete`を拒否します。`reg query`は通過します。`echo`など未知のコマンドの引数は、削除コマンド名と完全に一致する語があれば拒否し（G1）、それ以外の文字列は通過します。`{}`は実行許可ではなく、他hookとホストの承認へ判断を委ねる応答です。
 
-拒否理由には、検知した命令・オプションと判定時のshell解釈を含めます。shell情報がない・未対応の場合は候補としての解釈であり、ローカル削除と確定したものではないと説明します。検索文字列やリモートスクリプトの引用が別shellで命令と解釈される可能性を区別し、Windows用CLIの案内をリモート削除へ適用しません。検査不能な構文や入力は、その原因を返します。
+拒否理由は`Prunlet rejected this command: <category>; detected token "<x>"; interpretation=<POSIX|PowerShell|CMD>.`の書式で、規則IDを含みます（1.0.60で文言と規則IDを変更しました）。shell情報がない・未対応の場合は候補としての解釈であり、ローカル削除と確定したものではないと説明します。検索文字列やリモートスクリプトの引用が別shellで命令と解釈される可能性を区別し、Windows用CLIの案内をリモート削除へ適用しません。検査不能な構文や入力は、その原因を返します。
 
 削除命令を検知していない拒否（構文を静的に検査できない場合）は、原因と書き換えの方向、ファイル削除用CLIの1行だけを返し、削除の詳しい案内は付けません。拒否のたびにエージェントの文脈を大きく消費しないためです。削除命令を検知した拒否は、従来どおり次の案内を付けます。
 
-削除と無関係な定型の構文は検査不能として扱いません。POSIX規則では、終端語を引用したヒアドキュメント（`<<'EOF'`・`<<"EOF"`・`<<\EOF`）の本文を、受け取る文が`cat`で標準出力を`/dev`・`/proc`以外の静的なパスへ書き出す形か、`tee`（`-a`・`-i`・`-p`・`--append`・`--ignore-interrupts`・`--`だけを静的なoptionとして取り、書き出し先は静的なパスだけ。標準出力（fdが空か`1`）もファイルか`/dev/null`へ向けた形だけ）か、`python`・`python3`・`py`・`node`にoptionだけを付けた形のときに限り、コマンドではなくdataとして読み飛ばします（インタプリタの本文は`-c`と同じく検査対象外）。パイプ・同じ行の後続文・出力先が変数・コマンド置換・逆引用符・グロブなどの動的な語の`cat`・`tee`・`/dev`・`/proc`の別表記（`//dev/stdout`・`/./dev/stdout`）や`..`を含む出力先・標準出力でないfd（`3>`等）への出力・`(`/`{`の中・`$(`や逆引用の中（新しい読みでは前の行から開いたままの逆引用を含む）・算術や`[[`の中・shellやssh・終端語を引用しない本文、終端語が英数字・`_`・`-`・`.`以外を含むか引用の中に退避・`$`を含む本文（`<<'EOF '`・`<<"E\"F"`・`<<$'EOF'`）は、従来どおり本文を文として検査します。本文の終わりはbashと同じく終端語と行全体が一致した行とします（`<<-`は先頭のタブだけを除きます。見出しの終端語の直後が`\r\n`のCRLFの入力では、終端行も`EOF\r`と完全一致させます）。字下げした終端語の行は本文の一部です。文として検査する本文と終端行はそれぞれ独立に読み、本文中の引用（`Don't`など）を終端の後ろへ持ち越しません。終端語を確定できないヒアドキュメント（退避を含む`$'…'`など）と、閉じない`"$(`は検査できないため拒否します。`"$(…)"`の中のヒアストリング（`count="$(wc -l <<< "$lines")"`）と、語頭の`#`から行末までのコメント（中の`'`・`)`を含む）は、閉じの判定に数えません。算術（`$((1<<2))`）や同じ行の逆引用の中の`<<`はヒアドキュメントとして扱いません。字句の読み分けで削除を見逃さないよう、POSIX規則と非strictのPowerShell規則は従来の読みでも検査し、どちらかで検知すれば拒否します（[設計](../DESIGN.md#フックのshell解析境界)）。終端語を引用しない本文（`<<EOF`）は、bashと同じく`$(…)`・逆引用の外の`'`・`"`を引用とせず`#`もコメントとしない読みでも検査します（`Don't $(unlink x)`は拒否されます）。制御構文の中の代入（`do n=$(basename $f)`）、`[`・`[[`、終端語の後ろのリダイレクトだけ（`done 2>&1`・`done < list`）も検査します。代入には`a+=1`・`a[0]=1`も含め、prefix・代入の後ろがリダイレクトだけの形（`exec 3>&-`・`exec >log 2>&1`・`FOO=1 >out`）は通します。リダイレクトとして読み飛ばすのは引用外・非退避の`<`・`>`で始まる語だけで、退避・引用した`\>`・`'>'`・`2">"x`はoptionの値などの通常の語として、`>-`は`-`という名前のファイルへのリダイレクト1語として読みます（`env -u \> unlink x`・`env >- unlink x`は拒否されます）。実行名の位置のブレース展開（`r{m,} x`・`{unlink,x}`）は、bashが展開後に実行名を決めるため検査できず拒否します。文として検査するヒアドキュメント本文の中（本文のJSON行`{"a":1,"b":2}`など）は、`{`・`}`を区切りとして読み、ブレース展開として拒否しません。引数の位置のブレース展開（`mkdir -p x/{a,b}`）は通します。PowerShellの`EncodedCommand`本文では、二重引用内の`$(...)`のうち変数・プロパティ参照・数値添字だけの形（`$($sw.Elapsed.TotalSeconds)`）と、静的な`.ps1`を`-File`で実行するpwsh（`-NoProfile`・`-NonInteractive`・`-NoLogo`・`-ExecutionPolicy <値>`のみ併用可）を通します。メソッド呼出し・コマンド・変数のパス・`-File -`は従来どおり拒否します。Windowsで`Bash`のshellが不明な場合は、POSIX規則でdataと読める本文も、CMD・PowerShellの候補解釈で従来どおり全文を検査します（本文の行頭の`rm`・`del`等は拒否されます。PowerShellは`python --% <<'EOF'`や引用の読み分けで`<<`を構文エラーにしないため、本文を除外しません）。
+削除と無関係な定型の構文は検査不能として扱いません。POSIXは型付きのASTを巡回して検査し、データとして読める引用・ヒアドキュメント本文は、受け取る文が削除を実行しない形のときだけ読み飛ばします。実行名の位置のブレース展開や動的な実行名など、実行されるコマンドを静的に決められない形は拒否します。`mkdir -p x/{a,b}`のように引数の位置にあるものは通します。検索系コマンドの検索語（`grep "rmdir"`）は通ります。PowerShellは構文木で、代入・パイプ・サブ式・メソッド呼び出しを読み、検査できない動的な形を拒否します。
 
-拒否時は配置済みexe・設定で、ファイルには`delete --paths-file <absolute-json-file>`、レジストリには`registry-delete --view <32|64> [--value-name <literal-name> | --value-name=] [--recursive] -- <single-key-path>`を最初からCMDで使う手順を案内します。レジストリで成功した`operationId`を保持し、`registry-restore <operationId>`（`restore`もレジストリ専用の別名）で非上書き復元します。ファイル・フォルダーは操作IDを保存せず、`recycled`の項目だけをWindowsのゴミ箱で復元できます。MCP代替入口は`delete_registry`・`restore_registry`です。view必須、既定値の空文字、完全ACLの権限とKTMの境界は[レジストリの削除と復元](readme/registry-deletion.md)を参照してください。削除許可とホスト承認を維持し、拒否対象を別経路で再試行しません。hook自身は削除・自動置換・PowerShell backend起動を行いません。
+拒否時は配置済みexe・設定で、ファイルには`delete --paths-file <absolute-json-file>`、レジストリには`registry-delete --view <32|64> [--value-name <literal-name> | --value-name=] [--recursive] -- <single-key-path>`を最初からCMDで使う手順を案内します。レジストリで成功した`operationId`を保持し、`registry-restore <operationId>`（`restore`もレジストリ専用の別名）で非上書き復元します。ファイル・フォルダーは操作IDを保存せず、`recycled`の項目だけをWindowsのゴミ箱で復元できます。MCP代替入口は`delete_registry`・`restore_registry`です。view必須、既定値の空文字、完全ACLの権限とKTMの境界は[レジストリの削除と復元](readme/registry-deletion.md)を参照してください。削除許可とホスト承認を維持し、拒否対象を別経路で再試行しません。hook自身は削除も自動置換も行いません（PowerShellの構文解析のために、ユーザー限定の名前付きパイプで常駐pwshを起動します。詳細は[PowerShell解析](agents/hook-powershell-analyzer.md)）。
 
 MCPの1行とhookの入力全体は、UTF-16の文字数で1,048,576文字まで受理します。MCPは空白だけの行を従来どおり無視します。それ以外の超過行は残りを改行まで読み捨ててエラーを返し、次の要求を処理します。不正なUTF-8を含む行も改行まで読み捨て、`id`を`null`にしたJSON-RPCのparse error（-32700）で拒否して次の要求を処理します（stdinの読取りそのものの失敗では従来どおり終了します）。hookは上限超過を検出するとEOFを待たず拒否します。読み取り中も保持する入力をこの上限までに抑えます。
 
 ### 検出保証の範囲外
 
-このhookは任意コードの全削除を検出する境界ではありません。動的なコマンド名、独自alias、.NETのファイルAPI、他言語のコード、外部スクリプト、対話型shellへ後から送る入力、入力の外で定義された環境変数の値、`for /f`が読むファイルの中身などは検出対象外です。PowerShellの`Start-Process`と`start`（`Start-Process`のalias）は、起動先が`cmd`・`.bat`・`.cmd`のときだけ拒否し、それ以外の起動先と引数は検出対象外です。cmd.exeが文字列を読み直す入り口のうち、次のものも検出を保証しません。
+このhookは任意コードの全削除を検出する境界ではありません。静的に決まらない実行名・本文は拒否しますが、次は検出を保証しません。
 
-- cmd.exeを起動する別の道具: `schtasks /tr`、`runas`、`wmic process call create`、`psexec`、`conhost`、`wt`、`xargs`・`find -exec`・Git Bashの`timeout 5 cmd //c …`や`winpty cmd //c …`のような前置き、PowerShellの`[Diagnostics.Process]::Start('cmd','/c …')`のような.NETの起動API（基準でも`rm`などを通している既存の限界です）。
+- 削除コマンド名の表にない手段（`git clean`・`robocopy /mir`・`rsync --delete`・`truncate`、上書き移動など）と、名前が`Delete*`などの危険なメソッドの表（S5）に当たらない.NETのAPI。
+- Windowsで`shell`を指定しない`exec_command`はPowerShellの1系統だけで読むため、bashの書き方（`>&-rm -f x`・`<&-unlink x`）はコマンド名`-rm`・`-unlink`と読まれて許可されます（Codexが実際にはcmdで実行した場合だけ削除が走ります）。逆に、bashの書き方の命令がPowerShellの構文エラーとして拒否（`S1`）されることもあります。
+- 未知のコマンドの静的な`-c`の値は先頭の語だけを削除語と照合するため、`foo -c 'cd d && rm x'`のように2語目以降にある削除語は見逃します（表に載せた`su`・`runuser`・`sg`・`script`・`flock`の本文は全体を検査します）。
+- 他言語のコード（`python -c "os.remove()"`・`node -e`など）と、外部ファイルの中身（`.bat`・`.cmd`・`pwsh -File`のスクリプト）。引数だけを検査し、ファイルの内容は読みません。
+- 引数の1語が削除コマンド名と完全一致しない形で、別のプログラムにコマンド文字列を渡す道具（`schtasks /tr`・`runas`・`wmic process call create`・`psexec`・`wt`・`conhost`など。G1は完全一致だけを見ます）。
 - 拡張子のない名前が`.cmd`・`.bat`に解決される起動。
-- Bashツールの入力での`if=`・`for=`・`call=`・`else=`の直結形（`if=1==1 del x`・`call=^^^del x`）。bashでは代入になり、`del`はGit Bashのコマンドではありません。Bashツール以外でshellがない入力は、cmd.exeの読みと区別できないため`if=`・`for=`・`call=`を拒否します。
-- shell=cmdの最上位での`if=`・`for=`・`call=`の直結形（`@for=^^^del x`・`call=1==1 del x`）。cmd.exeが`=`を区切りとして読む形で、後ろが実行にならない構文も含みます。最上位の入力は字句規則だけで検査します。
-- 実行名や`if`の直後に`^`を置いて語を作り替える形（`^^^del x`・`if^1==1 del x`・`if 1==1^del x`）。cmd.exeは`^del`のような別の名前として読むため実行されない形が大半ですが、すべてを再現して確かめる規則は置きません。
-- 最上位のCLI呼び出しで、引用の中に`&`を入れて、cmd.exeの引用の読みとのずれを突く形（引用の開閉がずれると、引用の外にあるはずの`&`以降が実行されます）。最上位の入力は字句規則だけで検査し、入れ子のcmdのような粗い規則は当てません。
-- 最上位の`if`の区切り形のうち、`^`で退避した`;`・`,`を条件と実行名の間に置く形（`if 1==1^;del x`・`if 1==1^,del x`）と、shell未指定・Bashツールの`if 1==2 (echo) else=del x`。条件の範囲（`exist`・`defined`・`errorlevel`は2語、`==`は直結形か分かれた形、`equ`などは3語）に、`==`を除いた後も引用の外の`=`が残る形（`if 1==1=del x`・`if 1 equ 1=del x`・`if exist a=del x`）は拒否します。
-- `.bat`・`.cmd`の中身。引数だけを検査し、ファイルの内容は読みません。
-- 入力の外で定義された環境変数。`%名前%`が展開される値は、同じ入力の中で定義されたものだけを扱います。
-- `cmd /c`以外の方法で複数行を順に実行するホスト。`cmd /c`は最初の改行より後ろを実行しないことを前提にしています。
-- `!CMDCMDLINE`（遅延展開の形）。`%CMDCMDLINE`だけを拒否します。
+- 入力の外で定義された環境変数の値、`for /f`が読むファイルの中身、対話型shellへ後から送る入力。
 
-エンコード済みコマンドは、単独の`pwsh -NoProfile -EncodedCommand <base64>`だけを復号して検査し、それ以外の形（省略形のoption、wrapper内、追加コマンドとの併用、引用・動的な値など）で認識したものは検査できないため拒否します。Prunletのローカル絶対パス検査・復元データ保存先の保護はCLIとMCPの入口で別途適用されます。通常の削除例とJSON一覧の制限は[ファイルの削除と復元](readme/file-deletion.md#windows)を参照してください。
+Prunletのローカル絶対パス検査・復元データ保存先の保護はCLIとMCPの入口で別途適用されます。通常の削除例とJSON一覧の制限は[ファイルの削除と復元](readme/file-deletion.md#windows)を参照してください。
 
 ## 保護されたレジストリへの明示アクセス
 

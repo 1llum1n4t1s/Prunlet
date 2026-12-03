@@ -19,7 +19,6 @@ Windows：用 PowerShell 7 运行安装程序，它会验证签名清单并自�
 ## 使用
 
 - [文件删除与恢复](docs/readme/file-deletion.md)：配合 `--paths-file` 使用 `delete [--dry-run] [--recursive]`。[输入与上限](docs/readme/file-deletion-input.md) · [结果与恢复](docs/readme/file-deletion-results.md)
-- [等待占用中的文件](docs/readme/delete-queue.md)：`delete-queue` 及其状态查询。
 - [注册表删除与恢复](docs/readme/registry-deletion.md)：仅限 Windows。[恢复](docs/readme/registry-restoration.md) · [保护与访问](docs/readme/registry-protection-access.md)
 - [恢复数据的保留](docs/readme/recovery-retention.md) · [旧数据迁移](docs/readme/legacy-migration.md)
 - [MCP 服务器](docs/readme/mcp-tools.md) · [Codex 集成](docs/readme/codex-integration.md)

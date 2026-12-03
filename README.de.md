@@ -19,7 +19,6 @@ Registrierung in KI-Tools: [MCP-Host](docs/readme/mcp-host-registration.md) · [
 ## Verwendung
 
 - [Dateien löschen und wiederherstellen](docs/readme/file-deletion.md): `delete [--dry-run] [--recursive]` mit `--paths-file`. [Eingabe und Grenzen](docs/readme/file-deletion-input.md) · [Ergebnisse und Wiederherstellung](docs/readme/file-deletion-results.md)
-- [Warten auf Dateien in Benutzung](docs/readme/delete-queue.md): `delete-queue` und dessen Status.
 - [Registry löschen und wiederherstellen](docs/readme/registry-deletion.md): nur Windows. [Wiederherstellung](docs/readme/registry-restoration.md) · [Schutz und Zugriff](docs/readme/registry-protection-access.md)
 - [Aufbewahrung der Wiederherstellungsdaten](docs/readme/recovery-retention.md) · [Migration alter Daten](docs/readme/legacy-migration.md)
 - [MCP-Server](docs/readme/mcp-tools.md) · [Codex-Integration](docs/readme/codex-integration.md)

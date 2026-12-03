@@ -19,7 +19,6 @@ Enregistrement dans les outils d'IA : [Hôte MCP](docs/readme/mcp-host-registrat
 ## Utilisation
 
 - [Suppression et restauration de fichiers](docs/readme/file-deletion.md) : `delete [--dry-run] [--recursive]` avec `--paths-file`. [Entrée et limites](docs/readme/file-deletion-input.md) · [Résultats et restauration](docs/readme/file-deletion-results.md)
-- [Attente des fichiers en cours d'utilisation](docs/readme/delete-queue.md) : `delete-queue` et son état.
 - [Suppression et restauration du registre](docs/readme/registry-deletion.md) : Windows uniquement. [Restauration](docs/readme/registry-restoration.md) · [Protection et accès](docs/readme/registry-protection-access.md)
 - [Conservation des données de récupération](docs/readme/recovery-retention.md) · [Migration des anciennes données](docs/readme/legacy-migration.md)
 - [Serveur MCP](docs/readme/mcp-tools.md) · [Intégration de Codex](docs/readme/codex-integration.md)

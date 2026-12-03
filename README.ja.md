@@ -19,7 +19,6 @@ AIツールへの登録: [MCPホスト](docs/readme/mcp-host-registration.md) ·
 ## 使い方
 
 - [ファイルの削除と復元](docs/readme/file-deletion.md): `--paths-file`を使う`delete [--dry-run] [--recursive]`。[入力と上限](docs/readme/file-deletion-input.md) · [結果と復元](docs/readme/file-deletion-results.md)
-- [使用中のファイルの待機](docs/readme/delete-queue.md): `delete-queue`とその状態確認。
 - [レジストリの削除と復元](docs/readme/registry-deletion.md): Windows専用。[復元](docs/readme/registry-restoration.md) · [保護とアクセス](docs/readme/registry-protection-access.md)
 - [復元データの保持](docs/readme/recovery-retention.md) · [旧データの移行](docs/readme/legacy-migration.md)
 - [MCPサーバー](docs/readme/mcp-tools.md) · [Codex連携](docs/readme/codex-integration.md)

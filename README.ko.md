@@ -19,7 +19,6 @@ AI 도구에 등록: [MCP 호스트](docs/readme/mcp-host-registration.md) · [C
 ## 사용법
 
 - [파일 삭제와 복원](docs/readme/file-deletion.md): `--paths-file`과 함께 쓰는 `delete [--dry-run] [--recursive]`. [입력과 제한](docs/readme/file-deletion-input.md) · [결과와 복원](docs/readme/file-deletion-results.md)
-- [사용 중인 파일 대기](docs/readme/delete-queue.md): `delete-queue`와 상태 확인.
 - [레지스트리 삭제와 복원](docs/readme/registry-deletion.md): Windows 전용. [복원](docs/readme/registry-restoration.md) · [보호와 접근](docs/readme/registry-protection-access.md)
 - [복구 데이터 보존](docs/readme/recovery-retention.md) · [이전 데이터 마이그레이션](docs/readme/legacy-migration.md)
 - [MCP 서버](docs/readme/mcp-tools.md) · [Codex 연동](docs/readme/codex-integration.md)

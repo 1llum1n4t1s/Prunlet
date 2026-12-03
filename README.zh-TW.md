@@ -19,7 +19,6 @@ Windows：用 PowerShell 7 執行安裝程式，它會驗證簽章清單並自�
 ## 使用
 
 - [檔案刪除與還原](docs/readme/file-deletion.md)：搭配 `--paths-file` 使用 `delete [--dry-run] [--recursive]`。[輸入與上限](docs/readme/file-deletion-input.md) · [結果與還原](docs/readme/file-deletion-results.md)
-- [等待使用中的檔案](docs/readme/delete-queue.md)：`delete-queue` 及其狀態查詢。
 - [登錄刪除與還原](docs/readme/registry-deletion.md)：僅限 Windows。[還原](docs/readme/registry-restoration.md) · [保護與存取](docs/readme/registry-protection-access.md)
 - [還原資料的保留](docs/readme/recovery-retention.md) · [舊資料遷移](docs/readme/legacy-migration.md)
 - [MCP 伺服器](docs/readme/mcp-tools.md) · [Codex 整合](docs/readme/codex-integration.md)
