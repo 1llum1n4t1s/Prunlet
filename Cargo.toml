@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "prunlet"
-version = "1.0.59"
+version = "1.0.60"
 edition = "2024"
 rust-version = "1.100.0"
 publish = false
@@ -26,6 +26,8 @@ path = "src/rust/bin/maintenance.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.23"
+# フックの POSIX 構文解析。構文の読みが判定に直結するため版を固定し、更新は手動で行う。
+brush-parser = "=0.5.0"
 chrono = { version = "0.4", features = ["serde"] }
 hex = "0.4"
 regex = "1"
@@ -50,6 +52,8 @@ velopack-test = []
 
 [build-dependencies]
 embed-resource = "3"
+# フックの規則表（rules.json）から、行ごとのテストを生成する
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 bytes = "1"

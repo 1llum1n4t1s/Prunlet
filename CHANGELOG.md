@@ -1,6 +1,29 @@
 # Changelog
 
-## 未リリース
+## 1.0.60 - 2026-12-02
+
+互換性を壊す変更を含む。
+
+- 削除判定フックの解釈系統を、入口で1つだけ決める方式にした。複数の系統での重ね読みと、未知のコマンドの`-c`本文をPOSIXとして読む処理は廃止した。互換性に関わる変更を含む。
+  - `exec_command`の`shell`は、Codexの`detect_shell_type`と同じ照合（大文字と小文字を区別し、完全一致のあとに場所と拡張子を外した名前で再照合）で引く。`pwsh`・`powershell`はPowerShell、`cmd`はCMD、`bash`・`sh`・`zsh`はPOSIXである。`Bash`ツールはPOSIX、PowerShellツールはPowerShellで変わらない。
+  - 互換性: `shell`を指定しない`exec_command`は、Windowsでは以前のPOSIX主の読みをやめ、PowerShellの1系統だけで読む（Windows以外はPOSIX）。未知の名前の`shell`は、Windowsでは以前のPOSIX主の読みをやめ、CMDで読む（Windows以外はPOSIX）。構文エラーはどの系統でも拒否する（PowerShellは`S1`）。
+  - 既知の限界: Windowsでshellを指定しない入力のbashの書き方（`>&-rm -f x`・`<&-unlink x`）は、PowerShellではコマンド名`-rm`・`-unlink`と読まれて許可される。Codexが実際にはcmdで実行した場合だけ、削除が走る。逆に、bashの書き方の命令がPowerShellの構文エラーとして`S1`で拒否されることがある（誤拒否側）。
+  - 自前のCMD解釈は、cmd.exeが実際に走る経路（`shell`が`cmd`・Windowsの未知のshell、`cmd /c`、`forfiles`、`.bat`・`.cmd`、`Start-Process`・`start`が起動する`cmd`）だけに残した。`cmd`のスイッチを認識できないときは、全引数を削除語（C2）と`^`・`%`・`!`（C3）で検査する。
+  - 名前でシェルと分かる位置（`bash`・`pwsh`・`cmd`など）は、引数のどの位置にあっても、そのシェルの系統で検査する。`su`・`runuser`・`sg`・`script`・`flock`は位置を見ない保守的な検査にし、動的な引数は拒否し、静的な引数は本文の候補としてPOSIXで検査する（`runuser -u 利用者 --`の後ろの動的な引数だけは通す）。
+  - 表に無い未知のコマンドの`-c`は、ただのオプションとして読む。動的な値は検査せず、静的な値は先頭の語だけを削除語と照合する（`wc -c "$f"`・`gcc -c "$src"`・`jq -c '.items[]'`は通る）。既知の限界として、`foo -c 'cd d && rm x'`のように2語目以降にある削除語は見逃し、`python -c "os.remove()"`のようなインタープリターのコードは検査の範囲外である。
+  - Windowsで`shell`が`bash`・`sh`・`zsh`のとき、Codexと同じくフックのPATH（PATHEXTつき）と退避先からその実行ファイルを探し、見つからなければCMDで読む（Windows以外は従来どおりPOSIX）。探索はCodexが使う`which` 8.0.0の規則に合わせる（PATHEXTは`.`で始まる項目だけを使い、未設定なら補わない。拡張子のない名前も候補にし、拡張子のない候補は`GetBinaryTypeW`が通るときだけ実行ファイルとみなす）。
+  - PowerShellは、別名・関数の書き換え経路のうち静的に分かる形だけを拒否する（G1）。`alias:`・`function:`のパス（`Microsoft.PowerShell.Core\Alias::`・静的な`Set-Location alias:`を含む）を読み取り系以外のコマンドが引数に取る形、`Set-Alias`・`New-Alias`・`Import-Alias`（`sal`・`nal`・`ipal`）、`New-PSDrive`の名前付き`-PSProvider`が静的にAlias・Functionの形が対象。コロンでつないだ形（`-Force:$true`・`-Path:alias:\q`）は名前と値として読む。既知の限界として、動的な値・パス・パイプ入力・splat・`-Target`、コロン形の引数に配列を渡す形（`New-Item -Path:Alias:,C:\work -Name q -Value pwsh`）、移動（`Set-Location -LiteralPath`・パイプ・`SetLocation`メソッド）を経由した相対パスの書き込み、`New-PSDrive`の位置引数と動的な`-PSProvider`、`Set-Content`・`Add-Content`を経由した別名・関数の書き換えは検出しない。
+  - 既知の限界: PowerShell解析の常駐サーバーの本人確認はユーザーの一致だけを見るため、同じユーザーのプロセスが立てた偽サーバーは防げない。偽サーバーの起動に使う`pwsh -File`はもともと中身を検査しないため、新たな抜け道にはならないとして塞がない。
+- 待機キューを廃止した（互換性を壊す変更）。CLIの`delete-queue`・`delete-queue-status`・`delete-queue-cancel`は全OSで明示エラー（終了コード1）を返し、MCPの`delete_files`の`action`・`jobId`引数は`-32602`で拒否する。macOSのqueueとMach IPCも撤去した。共有・ロック違反の対象は待機せず`failed`として返り、自動再送しない。使用中の理由は`error`の診断で確認し、閉じてから`delete`をやり直す。
+- ハードリンク保護を廃止した（互換性を壊す変更）。リンク数が2以上のファイルも通常どおり削除し、ほかの別名は消さない。
+- 診断文言を変えた（互換性を壊す変更）。保持元の診断はRestart Managerだけになり、プロセス走査・起動元チェーン・ロード済みモジュールの診断は出なくなった。`error`の文言は`Lock diagnostics observed: PID n (name), ...`・`Lock diagnostics: no current Restart Manager file user was identified.`・`Lock diagnostics unavailable ({reason}); ...`である。結果JSONのフィールドは変わらない。
+- 削除判定フックを作り直し、拒否理由の文言と規則IDを変えた（互換性を壊す変更）。拒否理由は`Prunlet rejected this command: <category>; detected token "<x>"; interpretation=<POSIX|PowerShell|CMD>.`の書式になった。POSIXは型付きの構文木（brush-parser =0.5.0）、PowerShellは常駐するpwshの公式Parser（名前付きパイプ、現在のユーザーだけ、10分アイドルで終了）で読み、CMDは許可制の規則で検査する。pwshが無いときは、PowerShellの解析が要る入力だけを拒否する。PowerShellツールの入力も判定するようになった（`settings.json`への登録は本人の確認が要る）。検査の失敗・期限切れ・入れ子の超過は拒否側に倒し、stdoutは常にJSON1行・終了コード0である。
+- フックの規則を追加・変更した。未知のコマンドの引数に削除コマンド名と完全に一致する語があれば拒否する（検索系の位置引数パターンは除く。`grep "rmdir"`は通る）。ssh先のコマンド文字列の削除語も検査する。`Set-Alias`・`New-Alias`は拒否する（`setsid`・`doas`・`watch`・`stdbuf`・`busybox`は後ろのコマンドを再検査する）。信頼するPrunletは、フックの`--cli-executable`と正規化後に一致するパスだけで、パス無しの`prunlet`は信頼しない。管理者起動の固定形は維持し、それ以外の昇格`Start-Process`は拒否する。規則表は`src/rust/protocol/hook/rules.json`になり、旧`hook-posix.json`と旧hook単体テストは撤去した。
+- フックの拒否が増える形を足した。PowerShellは`% Delete`・`ForEach-Object -MemberName`・`.ForEach('Delete')`・`[PowerShell]::Create().AddCommand`、モジュール修飾の`Set-Alias`、`${alias:}`・`${function:}`への代入、共通パラメーター`-ov`・`-pv`・`-ev`・`-wv`・`-iv`、`Invoke-CimMethod -MethodName Delete`・`Remove-WmiObject`・`Remove-CimInstance`・`Clear-Item`を拒否する。POSIXは`$'\x72m'`・`printf`・`echo -e`の復号、ksh・fish・tcshなどの`-c`、`find -exec sh -c`、`xargs sh -c`、`trap`・`builtin`・`alias`・`git -c alias`・`at`・`su -c`・`doas`・`wsl`・`setsid`の本文の再検査を足し、`/bin/rm`のようにパスのbasenameが削除コマンド名と一致する語もG1で拒否する。`sudo -s`・`watch`・`parallel`の動的な本文は拒否する。ssh先の文字列は`$@`・`${u}`・`$'..'`を剥がして検査する。未知のコマンドの`-c`はただのオプションとして読み（この版の先頭の項）、`wc -c *.md`は通る。
+- 常駐pwshのパイプは、接続のたびにサーバーのプロセスの本人（SID・uid）を確かめ、作業フォルダーを固定して起動する。
+- 永久削除のツリー削除を2パスに作り直した。パス1で相対openにより全handleを捕捉し、パス2で後順に空確認と即時削除設定の再照合を行って固定handleで削除する。open回数は対象数に比例する。ジャンクション・シンボリックリンクはリンク自体を消して中へ降りず、未対応のreparse tagは`Unsupported reparse point`として拒否する。時刻による照合は廃止した。永久削除への切替は従来どおりで、独自のゴミ箱は作らない。
+- 検証スクリプトを新構成へ追従した。`Verify-DeferredDeleteQueue.ps1`・`Verify-HardlinkEntryTimes.ps1`・`Verify-MacQueueIpc.py`は廃止し、`Verify-HookParsing.ps1`は入口契約の実プロセス確認と`rules.json`全行の実プロセス照合にした。
+- `.github/dependabot.yml`でbrush-parserの更新を無視し、`=0.5.0`に固定した。
 
 ## 1.0.59 - 2026-11-30
 
