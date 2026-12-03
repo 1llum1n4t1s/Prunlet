@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.63 - 2026-12-03
+
+- 削除判定フックの規則S7（固定形以外の`Start-Process -Verb RunAs`を拒否）に例外E1を加えた。本人が管理者権限で`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`（REG_MULTI_SZ）に登録した絶対パスの`.exe`だけ、引数なしの静的な形（任意で`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`）で管理者起動を許可する。シェル・インタープリター・Prunlet自身・`Windows`配下は登録しても無効で、`-ArgumentList`・リダイレクト・資格情報・環境の指定は拒否する。Bash・cmdから入れ子で起動するpwshは`-NoProfile`付きのときだけ許可する。登録の手順と残るリスクは`docs/integration.md`に書いた。
+- `scripts/Verify-HookParsing.ps1`は、登録済みのパスを渡す`-ElevatedExecutable`が必須になった。
+
 ## 1.0.62 - 2026-12-03
 
 - 1.0.61もLinux向けのテストが通らなかったため、Linux・macOS版を公開していない（Windows版は1.0.60・1.0.61とも公開した）。Linux・macOSでは、1.0.60と1.0.61の項の変更がこの版で初めて配信される。
