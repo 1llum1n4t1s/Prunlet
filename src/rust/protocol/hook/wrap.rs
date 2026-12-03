@@ -141,42 +141,15 @@ fn pwsh_stdin(cx: &mut Ctx, stdin: &Stdin, depth: u32) -> Verdict {
 }
 
 fn analyze(cx: &mut Ctx, code: &str, sentinel: bool, depth: u32) -> Verdict {
-    // 入れ子の pwsh は `-NoProfile` のときだけ、登録済み実行ファイルの昇格起動（E1）を許す
-    let elevation = cx.noprofile;
+    // 入れ子の pwsh では、昇格起動（E2）を使わない（入口の本文だけが対象）
     cx.ps.analyze(
         &PsRequest {
             code,
             sentinel,
-            elevation,
+            elevation: false,
         },
         depth + 1,
     )
-}
-
-/// 本文の前の選択肢に、値なしの `-NoProfile`（略記を含む）があるか。本文の中の同じ語は数えない。
-/// 値を取るか決まらない選択肢以降は読まず、見つからない側（E1 を使わない側）に倒す
-fn has_noprofile(args: &[Arg]) -> bool {
-    let mut i = 0;
-    while let Some(t) = args
-        .get(i)
-        .and_then(|a| a.value.as_deref())
-        .filter(|t| pw_opt(t))
-    {
-        let (head, attached) = t.split_once(':').map_or((t, None), |(h, v)| (h, Some(v)));
-        let name = pw_name(head);
-        match pw_kind(&name) {
-            PwOpt::Skip(Arity::Flag)
-                if attached.is_none() && name.len() >= 3 && "noprofile".starts_with(&name) =>
-            {
-                return true;
-            }
-            PwOpt::Skip(Arity::Value) if attached.is_none() => i += 1,
-            PwOpt::Skip(Arity::Flag) => {}
-            _ => return false,
-        }
-        i += 1;
-    }
-    false
 }
 
 /// pwsh の本文。動的な部分は番兵の名前に置き換えて解析へ渡す（W4）
@@ -289,10 +262,7 @@ fn skip_to(i: usize, ar: Arity, attached: bool) -> Vec<usize> {
 
 /// 値の有無が決まらないオプションは両方の解釈で本文を調べ、どちらかが拒否なら拒否する（位置ごとに1回だけ調べる）
 pub fn check_pwsh(cx: &mut Ctx, args: &[Arg], stdin: &Stdin, depth: u32) -> Verdict {
-    let saved = std::mem::replace(&mut cx.noprofile, has_noprofile(args));
-    let out = pw_steps(cx, args, stdin, depth);
-    cx.noprofile = saved;
-    out
+    pw_steps(cx, args, stdin, depth)
 }
 
 fn pw_steps(cx: &mut Ctx, args: &[Arg], stdin: &Stdin, depth: u32) -> Verdict {

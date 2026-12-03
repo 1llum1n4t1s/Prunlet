@@ -24,7 +24,7 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 | S3・S4 | `iex`（拒否文は`P7`）、動的なコマンド名（`P6`） |
 | S5 | 危険なメソッド（`Delete*`・`InvokeScript`・`AddScript`・`AddCommand`・`NewScriptBlock`・`GetMethod(s)`・`InvokeMember`など）。`ForEach-Object -MemberName`・`.ForEach()`・`Invoke-CimMethod -MethodName`など名前を文字列で渡す経路も同じ検査。`${alias:x}=`・`${function:x}=`も拒否 |
 | S7 | 固定形でない`-Verb`付き`Start-Process` |
-| E1 | [許可リスト](#許可リストによる昇格)の登録先だけS7を外す |
+| E2 | [静的な絶対パスexeの昇格起動](#静的な絶対パスexeの昇格起動e2)だけS7を外す（旧E1の登録制は廃止） |
 | S8 | `$PSDefaultParameterValues`の設定 |
 | S9 | 動的部分が二重引用の中だけなら、最後の`/`・`\`より後ろを実行名として判定 |
 | S11 | 解析器が使えない |
@@ -43,12 +43,12 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 
 `Start-Process`は、起動先が静的な`cmd`、`-ArgumentList`が単引用の1文字列で、配置済みCLIと同じ`--config`を含む形だけを許可する。読むのは既知の名前付き引数だけで、位置引数・省略形・重複は固定形としない。全文は[連携手順](../integration.md#sandboxとゴミ箱へのアクセス)。
 
-## 許可リストによる昇格
+## 静的な絶対パスexeの昇格起動（E2）
 
-本人が管理者権限で`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`（REG_MULTI_SZ、1行1絶対パス）へ登録した実行ファイルだけ、`-Verb RunAs`で起動できる。Claudeが書けない場所が要件なので`config.json`にもCLIにも置かない。読めない値は空（拒否側）。字句規則・無効にする名前・許可形・残るリスクは[連携手順](../integration.md#hookの検査範囲)が正本。
+登録なしで、静的な絶対パスの`.exe`への`Start-Process -Verb RunAs`を確認なしで許可する（本人の決定。UAC無効の環境で昇格を気にしない）。旧E1のHKLM`ElevatedExecutables`の登録制は廃止し、既存の値は読まない（キーも消さない）。字句規則・無効にする名前・許可形・残るリスクは[連携手順](../integration.md#hookの検査範囲)が正本。
 
-- 照合は正規化なし・ASCII大小無視の完全一致。
-- 外すのはS7だけで、S2・S5・G1などは続ける。`-NoProfile`の無い入れ子pwshでは許可リストを空にする（`Ctx.noprofile`→`PsRequest.elevation`）。
+- 使えるのはWindowsの`PowerShell`ツールの本文だけ（`mod.rs`の`may_elevate`→`PsRequest.elevation`）。入れ子のpwsh・Bashツール・`exec_command`（Codexの形）・`turn_id`のある入力は使えず、S7で拒否する。
+- 外すのはS7だけで、S2・S5・G1などは続ける。`-ArgumentList`・動的な値・変数の定数伝播での許可には広げない。
 - 行群は`rules.json`の`elev_allow_*`・`elev_deny_*`。
 
 ## 入口

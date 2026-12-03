@@ -54,25 +54,8 @@ fn run_row(index: usize) {
         tool_input["shell"] = json!(shell);
     }
     let input = json!({"tool_name": text("tool"), "tool_input": tool_input});
-    // 登録済みの許可リストは固定の値を注入する（先頭以外は、登録しても無効な項目の拒否を確かめる）
-    let allow = [
-        r"C:\fixture\elevated.exe",
-        r"C:\Windows\System32\cmd.exe",
-        r"C:\fixture\pwsh.exe",
-        r"C:\fixture\prunlet.exe",
-        r"C:\Windows\Temp\elevated.exe",
-        r"C:\fixture\prunlet-dev.exe",
-    ]
-    .map(String::from)
-    .to_vec();
-    let output = inspect_with(
-        &input,
-        Path::new(CONFIG),
-        Path::new(CLI),
-        shared().clone(),
-        allow,
-    )
-    .expect("入口は常に JSON を返す");
+    let output = inspect_with(&input, Path::new(CONFIG), Path::new(CLI), shared().clone())
+        .expect("入口は常に JSON を返す");
     let got = parsed(&output);
     let id = text("id");
     match (text("expect"), got) {

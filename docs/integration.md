@@ -115,24 +115,16 @@ CMD（`cmd /c`・`/k`・`/r`の本文、`shell=cmd`の入力、`forfiles /c`、`
 - Prunlet CLIはcmdを経由せず、PowerShellから`& '<prunlet.exe>' --config '<config>' delete --paths-file <json>`と直接起動します。cmdを経由する呼び出し（`cmd.exe //d //c "<prunlet.exe> --config <config> delete …"`など）も、本文の先頭語が`--cli-executable`と一致し、`&`・`|`で連結しなければ通ります。連結する場合や、`%`・`!`・`^`を含む引数が要る場合は、PowerShellから直接起動してください。
 - `if`・`for`・`call`・`start`に特別な規則はなく、文の中の削除語（C2）と、`cmd`・`pwsh`・`sh`・`forfiles`・`reg`・`Start-Process`など呼び出し先の本文の再検査で判定します。`for /f`のコマンド集合に削除語があれば拒否され、なければ通ります。`.bat`・`.cmd`は、引数に削除語を含めない形で起動します（C7）。Git Bashの`start`は実体が`$COMSPEC //c start 引数…`を実行するため、`start`の全引数をcmdの本文として読みます（`%`を含むURLや動的な引数は拒否され、`COMSPEC`へ`cmd`以外を代入する形も拒否されます）。
 - `set X=1 & echo %X%`のように、同じ入力の中で定義した変数でも、`%`・`!`を含む本文は拒否されます。値はPowerShellの変数に持たせます。
-- 管理者権限が要る起動は、[固定形](#sandboxとゴミ箱へのアクセス)の`Start-Process cmd -Verb RunAs`と、次の許可リストに登録した実行ファイルの起動だけが通ります。それ以外の`-Verb`付き`Start-Process`は拒否されます（S7）。
+- 管理者権限が要る起動は、[固定形](#sandboxとゴミ箱へのアクセス)の`Start-Process cmd -Verb RunAs`と、次の静的な絶対パスの実行ファイルの起動（E2）だけが通ります。それ以外の`-Verb`付き`Start-Process`は拒否されます（S7）。
 
-管理者起動の許可リストは、レジストリ`HKLM\SOFTWARE\Prunlet\Hook`の値`ElevatedExecutables`（REG_MULTI_SZ、1行に1つの絶対パス）です。Claudeが書けない場所であることが要件のため、`config.json`には置かず、書き込み用のCLIも用意しません。本人が管理者のPowerShellで登録します。読めない値・不正な値は空として扱い、拒否側に倒します。
+静的な絶対パスの`.exe`への昇格起動（規則E2）は、登録なしで確認も出さずに通します。UACを無効にした環境で昇格を気にしないという本人の決定によるものです。旧版の`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`（登録制、規則E1）は廃止し、既存の値は読みません（キーは消しません）。
 
-```powershell
-New-Item -Path 'HKLM:\SOFTWARE\Prunlet\Hook' -Force | Out-Null
-New-ItemProperty -Path 'HKLM:\SOFTWARE\Prunlet\Hook' -Name ElevatedExecutables -PropertyType MultiString -Value @('C:\Program Files\Shisui\Shisui.exe') -Force
-```
+- 使えるのは、Windowsの`PowerShell`ツールの本文だけです。Bashツールからの起動、入れ子の`pwsh`・`powershell`（`-NoProfile`の有無を問わない）、Codexの形（`exec_command`、`turn_id`のある入力）は、S7で拒否します。
+- 起動先は字句だけで検査します（正規化はしません）。`X:\`で始まり、区切り間の文字は`[A-Za-z0-9 _.-]`、末尾は`.exe`、260文字以内です。`..`・`.`・末尾のドットや空白・`~`・代替データストリーム・`/`・`\\?\`・UNC・ワイルドカード・相対パス・変数や展開を含む値は拒否します。任意ドライブの`Windows`配下と、`--cli-executable`と同じパス、`prunlet`で始まる名前、インタープリター・シェル・LOLBin・Prunlet自身（`cmd`・`pwsh`・`powershell`・`bash`・`wsl`・`bun`・`node`・`python*`・`dotnet`・`mshta`・`rundll32`・`regsvr32`・`msiexec`・`reg`・`explorer`・`sudo`・`runas`・`psexec`・`prunlet`など）も対象外です。
+- 通る形は、`Start-Process`・`saps`・`start`に、静的な`-FilePath`または位置引数1つ、`-Verb RunAs`、任意で`-Wait`・`-PassThru`・`-WindowStyle`・絶対パスの`-WorkingDirectory`を付けたものだけです。`-ArgumentList`・リダイレクト・`-NoNewWindow`・`-Credential`・環境系の引数・省略形・`-名前:値`の形・重複・変数の定数伝播は拒否します。S7だけを外し、他の検査（削除語・G1など）は続けます。入力の中に拒否が1つでもあれば全体を拒否します。
+- 残るリスク: 起動先のexeの中身をClaudeが書き換えられる場合（ユーザーが書けるフォルダーのexeなど）、確認なしで管理者として実行されます。(a) 昇格したプロセスが`HKCU\Environment`の`DOTNET_STARTUP_HOOKS`・`COR_PROFILER`・`CORECLR_*`などを読む可能性がある（未実測）。(b) `-WorkingDirectory`の場所から設定ファイルやDLLを読み込む可能性がある（未実測）。`-WorkingDirectory`を省くと、現在の場所（`Set-Location`の後を含む）が作業フォルダーになるので、同じ読み込みがその場所から起こりうる。
 
-登録は、導入済みで管理者だけが書ける場所（`C:\Program Files\`配下など）の実行ファイルにします。デバッグビルドの出力先（ユーザーが書けるフォルダー）を登録すると、Claudeがその中身を書き換えて管理者として実行できてしまうため、登録する場合はこのリスクを承知のうえで行います。
-
-- 登録するパスは字句だけで検査します（正規化はしません）。`X:\`で始まり、区切り間の文字は`[A-Za-z0-9 _.-]`、末尾は`.exe`、260文字以内です。`..`・`.`・末尾のドットや空白・`~`・代替データストリーム・`/`・`\\?\`・UNC・ワイルドカード・相対パスは無効です。任意ドライブの`Windows`配下と、`--cli-executable`と同じパス、`prunlet`で始まる名前、インタープリター・シェル・LOLBin・Prunlet自身（`cmd`・`pwsh`・`powershell`・`bash`・`wsl`・`bun`・`node`・`python*`・`dotnet`・`mshta`・`rundll32`・`regsvr32`・`msiexec`・`reg`・`explorer`・`sudo`・`runas`・`psexec`・`prunlet`など）は、登録しても無効です。
-- 起動パスとの照合は、ASCIIの大文字・小文字を区別しない完全一致です。
-- 通る形は、`Start-Process`・`saps`・`start`に、静的な`-FilePath`または位置引数1つ、`-Verb RunAs`、任意で`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`を付けたものだけです。`-ArgumentList`・リダイレクト・`-NoNewWindow`・`-Credential`・環境系の引数・省略形・`-名前:値`の形・重複は拒否します。登録と一致してもS7だけを外し、他の検査は続けます。BashやcmdからのpwshのネストにもPowerShellと同じ判定を使いますが、`pwsh`・`powershell`が入れ子で起動される場合は`-NoProfile`（略記可）が先頭側のオプションにあるときだけE1を使い、無ければS7で拒否します（プロファイルの`$PSDefaultParameterValues`による引数注入を避けるため）。この判定は、PowerShellツール直下の`pwsh -c`にも同じく働きます。規則IDはE1です。
-- 残るリスク: 登録したパスの中身をClaudeが書き換えられる場合（デバッグビルドの出力先など）、確認なしで管理者として実行されます。導入済みで管理者だけが書ける場所（Program Filesの署名済みexeなど）の登録のほうが安全です。
-- 残るリスク（防ぎきれていないもの）: (a) 入れ子のpwshに`-NoProfile`が無い場合、PowerShellプロファイルの`$PSDefaultParameterValues`で`Start-Process`に引数を足せる（上の`-NoProfile`の条件で防ぐ）。(b) 昇格したプロセスが`HKCU\Environment`の`DOTNET_STARTUP_HOOKS`・`COR_PROFILER`・`CORECLR_*`などを読む可能性がある（未実測）。(c) `-WorkingDirectory`の場所から設定ファイルやDLLを読み込む可能性がある（未実測）。
-
-判定の実装は[PowerShell解析](agents/hook-powershell-analyzer.md#許可リストによる昇格)、規則表の行群は`elev_allow_*`・`elev_deny_*`（[規則表](agents/hook-rules-table.md)）です。
+判定の実装は[PowerShell解析](agents/hook-powershell-analyzer.md#静的な絶対パスexeの昇格起動e2)、規則表の行群は`elev_allow_*`・`elev_deny_*`（[規則表](agents/hook-rules-table.md)）です。
 
 拒否例・通過例と、許容する誤拒否の一覧は[フックの規則表](agents/hook-rules-table.md)（`rules.json`）にあります。
 
@@ -196,7 +188,7 @@ MCPの1行とhookの入力全体は、UTF-16の文字数で1,048,576文字まで
 - 引数の1語が削除コマンド名と完全一致しない形で、別のプログラムにコマンド文字列を渡す道具（`schtasks /tr`・`runas`・`wmic process call create`・`psexec`・`wt`・`conhost`など。G1は完全一致だけを見ます）。
 - 拡張子のない名前が`.cmd`・`.bat`に解決される起動。
 - 入力の外で定義された環境変数の値、`for /f`が読むファイルの中身、対話型shellへ後から送る入力。
-- 昇格の経路のうち、`-Verb`を使わない起動と、`Start-Process`以外の起動。(a) マニフェストが`requireAdministrator`のexeは、`-Verb`なしでも昇格します。(b) Windowsの`sudo`は前置コマンドとして本文を再検査するだけで、昇格自体は止めません。(c) `[Diagnostics.Process]::Start`と`ProcessStartInfo.Verb`への`runas`の指定は、未実測です。許可リストの残るリスクは[管理者起動の許可リスト](#hookの検査範囲)の説明に書いています。
+- 昇格の経路のうち、`-Verb`を使わない起動と、`Start-Process`以外の起動。(a) マニフェストが`requireAdministrator`のexeは、`-Verb`なしでも昇格します。(b) Windowsの`sudo`は前置コマンドとして本文を再検査するだけで、昇格自体は止めません。(c) `[Diagnostics.Process]::Start`と`ProcessStartInfo.Verb`への`runas`の指定は、未実測です。E2の残るリスクは[静的な絶対パスの昇格起動](#hookの検査範囲)の説明に書いています。
 
 Prunletのローカル絶対パス検査・復元データ保存先の保護はCLIとMCPの入口で別途適用されます。通常の削除例とJSON一覧の制限は[ファイルの削除と復元](readme/file-deletion.md#windows)を参照してください。
 

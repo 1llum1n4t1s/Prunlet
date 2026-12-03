@@ -16,7 +16,6 @@ fn deep_nesting_is_rejected_before_asking_the_analyzer() {
         Client::with_idle("never-started", 1).with_program("prunlet-no-such-program"),
         CLI,
         CONFIG,
-        &[],
     );
     let code = "(".repeat(70);
     let v = a.analyze(
@@ -36,14 +35,7 @@ fn missing_pwsh_rejects_only_inputs_that_need_it() {
     let client = Client::with_idle("missing-pwsh", 1).with_program("prunlet-no-such-program");
     let ask = |command: &str| {
         let input = json!({"tool_name": "Bash", "tool_input": {"command": command}});
-        inspect_with(
-            &input,
-            Path::new(CONFIG),
-            Path::new(CLI),
-            client.clone(),
-            Vec::new(),
-        )
-        .unwrap()
+        inspect_with(&input, Path::new(CONFIG), Path::new(CLI), client.clone()).unwrap()
     };
     let began = Instant::now();
     let denied = ask("pwsh -Command 'Get-Date'");
@@ -59,6 +51,28 @@ fn missing_pwsh_rejects_only_inputs_that_need_it() {
         began.elapsed()
     );
     assert_eq!(ask("ls -la"), json!({}));
+}
+
+/// 昇格起動（E2）は Windows の PowerShell ツールだけ。同じ本文でも `turn_id` のある入力（Codex の形）は拒否する
+#[cfg(windows)]
+#[test]
+fn elevation_is_denied_for_codex_shaped_input() {
+    let _lock = super::cold_lock();
+    let client = Client::with_idle(&format!("elev-{}", std::process::id()), 20);
+    let ask = |extra: Option<&str>| {
+        let mut input = json!({"tool_name": "PowerShell", "tool_input": {"command": r"Start-Process -FilePath C:\fixture\app.exe -Verb RunAs"}});
+        if let Some(id) = extra {
+            input["turn_id"] = json!(id);
+        }
+        inspect_with(&input, Path::new(CONFIG), Path::new(CLI), client.clone()).unwrap()
+    };
+    assert_eq!(ask(None), json!({}));
+    let denied = ask(Some("t1"));
+    let text = denied
+        .pointer("/hookSpecificOutput/permissionDecisionReason")
+        .and_then(|v| v.as_str())
+        .expect("拒否される");
+    assert!(text.contains(cat::PS_ELEVATE), "{text}");
 }
 
 /// 同時の冷起動でも、どちらの要求も応答を得て、常駐は1つだけ残る（パイプのインスタンスは1）

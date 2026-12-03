@@ -148,7 +148,7 @@ pub struct PsRequest<'a> {
     pub code: &'a str,
     /// 動的な部分を番兵の名前に置き換えた本文か（W4）。単引用の文字列定数の中だけなら許可する。
     pub sentinel: bool,
-    /// 登録済み実行ファイルの昇格起動（E1）を使えるか。入口の本文は真、入れ子の pwsh は `-NoProfile` 付きのときだけ真
+    /// 静的な絶対パス exe の昇格起動（E2）を使えるか。Windows の PowerShell ツールの本文だけ真で、入れ子の pwsh・他のツールは偽
     pub elevation: bool,
 }
 
@@ -163,18 +163,11 @@ pub struct Ctx<'a> {
     pub cli: &'a str,
     pub ps: &'a mut dyn PsAnalyzer,
     pub interp: Interp,
-    /// いま検査している入れ子の pwsh が `-NoProfile` 付きか（プロファイルの `$PSDefaultParameterValues` で引数を足されないことの条件）
-    pub noprofile: bool,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(cli: &'a str, ps: &'a mut dyn PsAnalyzer, interp: Interp) -> Ctx<'a> {
-        Ctx {
-            cli,
-            ps,
-            interp,
-            noprofile: false,
-        }
+        Ctx { cli, ps, interp }
     }
 }
 

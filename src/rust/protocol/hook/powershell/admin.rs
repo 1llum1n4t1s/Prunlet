@@ -44,10 +44,11 @@ pub fn is_elevated_start(event: &Value) -> bool {
         })
 }
 
-/// 登録された実行ファイルだけを昇格起動する許可形（規則 E1）。
-/// `Start-Process [-FilePath] <登録済み exe> -Verb RunAs [-Wait] [-PassThru] [-WindowStyle <静的>] [-WorkingDirectory <絶対パス>]` の完全名だけを許す。
-/// 一致しても S7 の拒否だけを外し、他の規則（削除語・G1 など）はそのまま通す。
-pub fn is_allowed_elevation(event: &Value, cli: &str, allow: &[String]) -> bool {
+/// 静的な絶対パスの exe を、確認なしで昇格起動する許可形（規則 E2。登録は要らない）。
+/// `Start-Process [-FilePath] <絶対パスの exe> -Verb RunAs [-Wait] [-PassThru] [-WindowStyle <静的>] [-WorkingDirectory <絶対パス>]` の完全名だけを許す。
+/// 起動先は `launchable` を通ること。一致しても S7 の拒否だけを外し、他の規則（削除語・G1 など）はそのまま通す。
+/// 入口が PowerShell ツールの本文で、Windows のときだけ呼ぶ（呼び出し側が `Trust::elevation` で決める）。
+pub fn is_allowed_elevation(event: &Value, cli: &str) -> bool {
     let name = &event["n"];
     let is_start = name["q"] == "b"
         && name["s"] == 1
@@ -63,10 +64,7 @@ pub fn is_allowed_elevation(event: &Value, cli: &str, allow: &[String]) -> bool 
     };
     shape.runas
         && shape.directory.is_none_or(|d| executable_path(d, false))
-        && executable_path(shape.file, true)
-        && allow
-            .iter()
-            .any(|entry| entry.eq_ignore_ascii_case(shape.file) && registrable(entry, cli))
+        && launchable(shape.file, cli)
 }
 
 /// 許可形から読み取った値
@@ -138,7 +136,7 @@ fn literal_value(v: &Value) -> Option<&str> {
 
 /// 昇格起動に使う絶対パスの字句検査（任意ドライブの `X:\` で始まり、各区切りは英数字・`_`・`.`・`-`・空白だけ）。
 /// 空区切り・`.`・`..`・末尾が `.` か空白の区切り・`~`・ドライブ指定以外の `:`・`/`・`\\?\`・UNC・ワイルドカード・相対は通さない。
-/// 全体は 260 文字以内で、`exe` なら末尾 `.exe` も求める。`Windows` 配下などの無効化は `registrable` が行う
+/// 全体は 260 文字以内で、`exe` なら末尾 `.exe` も求める。`Windows` 配下などの無効化は `launchable` が行う
 fn executable_path(path: &str, exe: bool) -> bool {
     let b = path.as_bytes();
     let Some(rest) =
@@ -213,14 +211,14 @@ const FORBIDDEN_STEMS: &[&str] = &[
     "cdb",
 ];
 
-/// 登録項目が許可リストとして有効か。字句検査に通り、`Windows` 配下・禁止の名前・配置済み CLI のどれでもないこと
-fn registrable(entry: &str, cli: &str) -> bool {
-    if !executable_path(entry, true) || entry.eq_ignore_ascii_case(cli) {
+/// 昇格起動の対象として有効か。字句検査に通り、`Windows` 配下・禁止の名前・配置済み CLI のどれでもないこと
+fn launchable(path: &str, cli: &str) -> bool {
+    if !executable_path(path, true) || path.eq_ignore_ascii_case(cli) {
         return false;
     }
-    let mut parts = entry[3..].split('\\');
+    let mut parts = path[3..].split('\\');
     let first = parts.next().unwrap_or("");
-    let file = entry.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+    let file = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
     let stem = file.strip_suffix(".exe").unwrap_or(&file);
     !first.eq_ignore_ascii_case("windows")
         && !FORBIDDEN_STEMS.contains(&stem)
@@ -346,20 +344,20 @@ fn admin_arguments(arguments: &str, cli: &str, config: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::registrable;
+    use super::launchable;
 
     #[test]
-    fn registrable_rejects_each_invalid_branch_alone() {
-        // 配置済み CLI と一致する項目は、名前が prunlet でなくても無効
-        assert!(!registrable(r"C:\Tools\cli.exe", r"c:\tools\CLI.exe"));
-        assert!(registrable(r"C:\Tools\cli.exe", r"C:\Tools\other.exe"));
+    fn launchable_rejects_each_invalid_branch_alone() {
+        // 配置済み CLI と一致する対象は、名前が prunlet でなくても無効
+        assert!(!launchable(r"C:\Tools\cli.exe", r"c:\tools\CLI.exe"));
+        assert!(launchable(r"C:\Tools\cli.exe", r"C:\Tools\other.exe"));
         // Windows 配下は任意ドライブでも無効
-        assert!(!registrable(r"D:\windows\Temp\a.exe", r"C:\x\cli.exe"));
+        assert!(!launchable(r"D:\windows\Temp\a.exe", r"C:\x\cli.exe"));
         // 禁止の名前・prunlet 始まり・python 始まり
-        assert!(!registrable(r"C:\Tools\nu.exe", r"C:\x\cli.exe"));
-        assert!(!registrable(r"C:\Tools\prunlet-dev.exe", r"C:\x\cli.exe"));
-        assert!(!registrable(r"C:\Tools\python3.exe", r"C:\x\cli.exe"));
-        assert!(registrable(
+        assert!(!launchable(r"C:\Tools\nu.exe", r"C:\x\cli.exe"));
+        assert!(!launchable(r"C:\Tools\prunlet-dev.exe", r"C:\x\cli.exe"));
+        assert!(!launchable(r"C:\Tools\python3.exe", r"C:\x\cli.exe"));
+        assert!(launchable(
             r"C:\Program Files\Shisui\Shisui.exe",
             r"C:\x\cli.exe"
         ));

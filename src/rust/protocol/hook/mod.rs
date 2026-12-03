@@ -12,7 +12,6 @@ use std::{
 
 mod cmd;
 mod command;
-mod elevate;
 mod model;
 mod posix;
 mod powershell;
@@ -220,8 +219,8 @@ struct Job {
     cli: String,
     config: String,
     client: Client,
-    /// 本人が登録した昇格起動の許可リスト（空なら昇格起動は固定形だけ）
-    allow: Vec<String>,
+    /// 昇格起動（E2）を使えるか。Windows の PowerShell ツールの入力だけ真
+    elevation: bool,
 }
 
 impl Job {
@@ -232,13 +231,13 @@ impl Job {
 
     /// 決めた系統の外部の解析器（POSIX は brush-parser、PowerShell は常駐の Parser）で本文を判定する
     fn read_as(&self, src: &str) -> Verdict {
-        let mut analyzer = Analyzer::new(self.client.clone(), &self.cli, &self.config, &self.allow);
+        let mut analyzer = Analyzer::new(self.client.clone(), &self.cli, &self.config);
         match self.mode {
             Mode::PowerShell => analyzer.analyze(
                 &PsRequest {
                     code: src,
                     sentinel: false,
-                    elevation: true,
+                    elevation: self.elevation,
                 },
                 0,
             ),
@@ -285,7 +284,7 @@ fn guarded(job: Job, limit: Duration) -> (Verdict, bool) {
 }
 
 /// フックの入力を判定する。製品の入口（常駐の PowerShell 解析器は塩なしの1つ）。
-/// 期限は入口（`started`）から数え、`elevate::registered()` の読取も含める
+/// 期限は入口（`started`）から数える
 fn inspect(
     input: &Value,
     config: &Path,
@@ -294,15 +293,7 @@ fn inspect(
     summary: &mut Summary,
 ) -> Result<Value> {
     let begun = Instant::now();
-    let result = judge(
-        input,
-        config,
-        cli,
-        Client::new(""),
-        elevate::registered(),
-        started,
-        summary,
-    );
+    let result = judge(input, config, cli, Client::new(""), started, summary);
     summary.inspect_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
     result
 }
@@ -345,7 +336,7 @@ pub fn dev_verdict(
         cli: cli.to_string_lossy().into_owned(),
         config: config.to_string_lossy().into_owned(),
         client: Client::new(salt),
-        allow: Vec::new(),
+        elevation: may_elevate(tool, None),
     };
     guarded(job, DEADLINE).0.err().map(DevReject::from)
 }
@@ -371,22 +362,21 @@ fn commands_of(arguments: &Value) -> Result<Vec<String>> {
 
 /// `judge` の、計時の要約を使わない形（単体テスト用。期限はこの呼び出しから数える）
 #[cfg(test)]
-fn inspect_with(
-    input: &Value,
-    config: &Path,
-    cli: &Path,
-    client: Client,
-    allow: Vec<String>,
-) -> Result<Value> {
+fn inspect_with(input: &Value, config: &Path, cli: &Path, client: Client) -> Result<Value> {
     judge(
         input,
         config,
         cli,
         client,
-        allow,
         Instant::now(),
         &mut Summary::default(),
     )
+}
+
+/// 昇格起動（E2）を使える入力か。Windows の `PowerShell` ツールだけで、Codex の形（`turn_id` あり）・
+/// `exec_command`・Bash ツールは使えない。`turn_id` は入力の最上位の値（`dev_verdict` は入力を持たないので None）
+fn may_elevate(tool: &str, turn_id: Option<&Value>) -> bool {
+    cfg!(windows) && tool == "PowerShell" && turn_id.is_none()
 }
 
 /// T1: 対象のツールか。T2: 検査できない形は拒否。T3: `command`・`cmd` を両方検査。
@@ -396,7 +386,6 @@ fn judge(
     config: &Path,
     cli: &Path,
     client: Client,
-    allow: Vec<String>,
     started: Instant,
     summary: &mut Summary,
 ) -> Result<Value> {
@@ -430,9 +419,9 @@ fn judge(
         cli: cli.to_string_lossy().into_owned(),
         config: config.to_string_lossy().into_owned(),
         client,
-        allow,
+        elevation: may_elevate(name, input.get("turn_id")),
     };
-    // 入口からの残り時間で数える（HKLM・stdin の読取に使った分も差し引く）
+    // 入口からの残り時間で数える（stdin の読取に使った分も差し引く）
     let (verdict, deadline) = guarded(job, DEADLINE.saturating_sub(started.elapsed()));
     summary.ps = stats.stats();
     summary.deadline = deadline;

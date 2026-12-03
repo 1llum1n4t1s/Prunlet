@@ -22,6 +22,8 @@
 
 実削除前にWindowsの実トークンと対象に必要な権限を確認する。現在のエージェントやストアアプリが非管理者という理由だけで、管理者起動を未試行のまま手動実行スクリプトを利用者へ渡さない。許可済みの削除に管理者権限が必要なら、ホストの許可範囲でエージェントが`Start-Process -Verb RunAs -WindowStyle Hidden`またはWindowsの管理者起動操作を使い、管理者CMD内から同じ配置済みPrunlet CLIと設定を直接使う。PowerShellによる起動制御は許容するが、Prunlet CLIを実行するshellはCMDとする。hookが本文を検査できるよう、起動は`Start-Process -FilePath cmd.exe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '/d /c ""<Prunlet CLI>" --config "<設定>" <削除コマンド> > <出力JSON> 2>&1"'`の形にする。起動先は静的な`cmd.exe`、引数は単一引用の文字列1つとし、`-FilePath`と`-ArgumentList`は名前付きで書く。Prunlet CLIと設定は配置済みの同じパスを使い、出力先は空白なしの`.json`にする。配列・二重引用・変数・`.cmd`ファイル経由・`&`等の演算子・非ASCIIや空白を含む引数にしない（hookが拒否する）。Prunlet自身の自動昇格禁止は、エージェントによるこの明示的な管理者起動を禁止するものではない。
 
+Windowsの`PowerShell`ツールでは、Prunlet CLI以外のexe（デバッグ中のアプリなど）も、静的な絶対パスの`Start-Process -FilePath <絶対パスのexe> -Verb RunAs [-Wait] [-PassThru] [-WindowStyle <値>] [-WorkingDirectory <絶対パス>]`の形なら管理者起動できる（登録は不要。`-ArgumentList`・動的な値・`Windows`配下やshellのexeは拒否）。`-Verb`と`-RedirectStandardOutput`などのリダイレクトは同時に使えないので、ログはアプリ自身にファイルへ書かせる。
+
 起動先の実トークン・必要なprivilege・CLIのJSON・終了コードと対象の状態を確認する。プロセスの起動成功だけで削除完了としない。必要な本人同意・認証は省略せず、UAC設定を変更しない。管理者起動が実際に失敗した場合、正式な拒否を受けた場合、本人操作が必要な場合に限り、試した経路と阻害理由を示して必要最小限の操作を依頼する。ホスト・Prunlet・管理ポリシーの拒否や結果不明を、管理者起動で迂回しない。
 
 ## ファイル・フォルダー削除

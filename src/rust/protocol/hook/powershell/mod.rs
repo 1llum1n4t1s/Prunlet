@@ -1,7 +1,7 @@
 //! PowerShell 本文の判定。常駐解析器（analyzer.ps1）が返す事象（コマンド・メソッド呼び出し）を、共通の判定表（command.rs）へ渡す。
 //! 規則: S1 構文エラー、S2 削除語、S3 iex、S4 動的な名前、S5 危険なメソッド、S7 Start-Process、S8 既定値の注入、
 //! S9 静的な末尾、S11 解析器不在、W4 動的値が単引用の文字列定数の中だけなら許可、
-//! E1 本人が HKLM に登録した実行ファイルだけの昇格起動（S7 の拒否だけを外す）。
+//! E2 PowerShell ツールの本文にある、静的な絶対パス exe の昇格起動（登録なし。S7 の拒否だけを外す）。
 mod admin;
 mod client;
 mod guard;
@@ -23,21 +23,19 @@ use serde_json::Value;
 /// W4 で動的な値の代わりに本文へ置く名前（`wrap.rs` と同じ）
 const W4_NAME: &str = "QQDYNQQ";
 
-/// 常駐の解析器を使う `PsAnalyzer`。`cli`・`config` は管理者起動の固定形の照合に、`allow` は本人が登録した昇格起動の許可リスト（規則 E1）に使う。
+/// 常駐の解析器を使う `PsAnalyzer`。`cli`・`config` は管理者起動の固定形の照合に使う。
 pub struct Analyzer {
     client: Client,
     cli: String,
     config: String,
-    allow: Vec<String>,
 }
 
 impl Analyzer {
-    pub fn new(client: Client, cli: &str, config: &str, allow: &[String]) -> Analyzer {
+    pub fn new(client: Client, cli: &str, config: &str) -> Analyzer {
         Analyzer {
             client,
             cli: cli.into(),
             config: config.into(),
-            allow: allow.to_vec(),
         }
     }
 }
@@ -92,25 +90,19 @@ impl PsAnalyzer for Analyzer {
             );
         };
         let (cli, config) = (self.cli.clone(), self.config.clone());
-        // 入れ子の pwsh が `-NoProfile` でなければ、プロファイルで引数を足されうるので E1 を使わない
-        let allow = if req.elevation {
-            self.allow.clone()
-        } else {
-            Vec::new()
-        };
         let trust = Trust {
             config: &config,
-            allow: &allow,
+            elevation: req.elevation,
         };
         let mut cx = Ctx::new(&cli, self, Interp::PowerShell);
         judge_reply(&mut cx, &reply, req, &trust, depth)
     }
 }
 
-/// 管理者起動の判定に使う、配置済みの設定と登録済みの許可リスト
+/// 管理者起動の判定に使う、配置済みの設定と、昇格起動（E2）を使える入口か
 struct Trust<'a> {
     config: &'a str,
-    allow: &'a [String],
+    elevation: bool,
 }
 
 /// 解析器の応答（構文エラー・事象の列）を判定する。構文エラーはどの系統でも拒否する（S1）
@@ -150,8 +142,9 @@ fn judge_command(cx: &mut Ctx, ev: &Value, sentinel: bool, trust: &Trust, depth:
     if admin::is_admin_start(ev, cx.cli, trust.config) {
         return Ok(());
     }
-    // 登録済みの実行ファイルの昇格起動（E1）は S7 の拒否だけを外し、下の他の規則は通す
-    if admin::is_elevated_start(ev) && !admin::is_allowed_elevation(ev, cx.cli, trust.allow) {
+    // 静的な絶対パス exe の昇格起動（E2）は S7 の拒否だけを外し、下の他の規則は通す
+    if admin::is_elevated_start(ev) && !(trust.elevation && admin::is_allowed_elevation(ev, cx.cli))
+    {
         return cx.deny(cat::PS_ELEVATE, "S7", "Start-Process -Verb");
     }
     let mut name = to_arg(&ev["n"], sentinel);
