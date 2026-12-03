@@ -107,13 +107,13 @@ MCP登録の実行内容は次のとおりです。
 
 `exec_command`系の`tool_input.shell`は、Codexの`detect_shell_type`と同じ照合（大文字と小文字を区別し、完全一致のあとに場所と拡張子を外した名前で再照合）で系統に引きます。`pwsh`・`powershell`はPowerShell、`cmd`はCMD、`bash`・`sh`・`zsh`はPOSIXです。ただしWindowsでは、Codexと同じくフックのプロセスのPATH（PATHEXTつき）と退避先（`/bin/bash`・`/usr/bin/bash`・`/bin/sh`・`/bin/zsh`）からその実行ファイルを探し、見つからなければCodexがcmd.exeで実行するためCMDで読みます（Windows以外は探しません）。未指定はWindowsではPowerShell、それ以外ではPOSIX、未知の名前はWindowsではCMD、それ以外ではPOSIXです。複数の系統で重ねて読むことはなく、構文エラーはどの系統でも拒否します。名前でシェルと分かる位置（`bash`・`pwsh`・`cmd`など）は、コマンドの引数のどの位置にあっても、そのシェルの系統で検査します。shell未指定の扱いに伴う限界は[検出保証の範囲外](#検出保証の範囲外)に書いています。
 
-CMD（`cmd /c`・`/k`・`/r`の本文、`shell=cmd`の入力、`forfiles /c`、`.bat`・`.cmd`の引数）は、字句解析を持たない許可制で読みます。本文を`&`・`|`・`(`・`)`・改行で文に分け、削除語（`del`・`erase`・`rd`・`rmdir`と削除コマンド名の表）が語として現れたら拒否し、cmd.exeが読み直して語を作れる`^`・`%`・`!`を含む本文も、削除と無関係でも拒否します。動的な部分（`$X`など）を含む`cmd`の本文も拒否します。先頭語がフックの`--cli-executable`と正規化後に一致する配置済みのPrunlet CLIは、`&`・`|`で連結しない限り許可します。規則C1〜C7の詳細は[フックのCMD規則](agents/hook-cmd-rules.md)です。
+CMD（`cmd /c`・`/k`・`/r`の本文、`shell=cmd`の入力、`forfiles /c`、`.bat`・`.cmd`の引数）は、字句解析を持たない許可制で読みます。本文を`&`・`|`・`(`・`)`・改行で文に分け、削除語（`del`・`erase`・`rd`・`rmdir`と削除コマンド名の表）が語として現れたら拒否し、cmd.exeが読み直して語を作れる`^`・`%`・`!`を含む本文も、削除と無関係でも拒否します。動的な部分（`$X`など）を含む`cmd`の本文も拒否します。先頭語がフックの`--cli-executable`と正規化後に一致する配置済みのPrunlet CLIは、`&`・`|`で連結しない限り許可します。規則C1〜C8の詳細は[フックのCMD規則](agents/hook-cmd-rules.md)です。
 
 次のように書き換えてください。
 
 - Windowsの操作はPowerShell（PowerShellツール、または`exec_command`の`shell=pwsh`）で直接書き、`cmd /c`を経由しません。`cmd /c "echo %PATH%"`のように`%`・`!`・`^`を含む本文は、削除と無関係でも拒否されます。
 - Prunlet CLIはcmdを経由せず、PowerShellから`& '<prunlet.exe>' --config '<config>' delete --paths-file <json>`と直接起動します。cmdを経由する呼び出し（`cmd.exe //d //c "<prunlet.exe> --config <config> delete …"`など）も、本文の先頭語が`--cli-executable`と一致し、`&`・`|`で連結しなければ通ります。連結する場合や、`%`・`!`・`^`を含む引数が要る場合は、PowerShellから直接起動してください。
-- `if`・`for`・`call`・`start`に特別な規則はなく、文の中の削除語（C2）と、`cmd`・`pwsh`・`sh`・`forfiles`・`reg`・`Start-Process`など呼び出し先の本文の再検査で判定します。`for /f`のコマンド集合に削除語があれば拒否され、なければ通ります。`.bat`・`.cmd`は、引数に削除語を含めない形で起動します（C7）。
+- `if`・`for`・`call`・`start`に特別な規則はなく、文の中の削除語（C2）と、`cmd`・`pwsh`・`sh`・`forfiles`・`reg`・`Start-Process`など呼び出し先の本文の再検査で判定します。`for /f`のコマンド集合に削除語があれば拒否され、なければ通ります。`.bat`・`.cmd`は、引数に削除語を含めない形で起動します（C7）。Git Bashの`start`は実体が`$COMSPEC //c start 引数…`を実行するため、`start`の全引数をcmdの本文として読みます（`%`を含むURLや動的な引数は拒否され、`COMSPEC`へ`cmd`以外を代入する形も拒否されます）。
 - `set X=1 & echo %X%`のように、同じ入力の中で定義した変数でも、`%`・`!`を含む本文は拒否されます。値はPowerShellの変数に持たせます。
 - 管理者権限が要る起動は、[固定形](#sandboxとゴミ箱へのアクセス)の`Start-Process cmd -Verb RunAs`と、次の許可リストに登録した実行ファイルの起動だけが通ります。それ以外の`-Verb`付き`Start-Process`は拒否されます（S7）。
 
@@ -158,6 +158,8 @@ text(result.output);
 先頭のASCIIコメントはGit Bashによる先頭スラッシュのパス変換を避けます。Base64は暗号化ではないため、秘密をコマンドやログへ埋め込まないでください。フックは`-EncodedCommand`の値（`-e`・`-ec`・`-enc`などの短縮、`/`・全角ダッシュ、`-EncodedCommand:<base64>`の直結を含む）を、どの経路のpwshでも復号し、他のPowerShell本文と同じ規則（常駐pwshのParserによる構文木）で検査します。値が動的な場合と、復号できないBase64は拒否します（P4）。復号本文の削除は拒否し、SSHへ渡す引数（ヒアストリングの変数を含む）は、リモートで解釈される系統を決められないため、削除語の字句検査で拒否します（H1）。上の例の`printf 'hello from Mac\n'`のように削除語を含まなければ通ります。shell不明の元コマンドをSSH名だけで許可する例外はありません。検出を保証しない範囲は[検出保証の範囲外](#検出保証の範囲外)にまとめています。
 
 登録するWindows hookコマンドは`<Systemのcmd.exe絶対パス> /d /c call "<prunlet-hook.exe>" --config "<config>" hook --cli-executable "<prunlet.exe>"`です。`prunlet-hook.exe`は`prunlet.exe`と同じexeを同じフォルダーへ別名で配置した入口で、ファイル名によりhook入口として動作し、この5引数の形（configと`--cli-executable`はどちらも絶対パス）だけを受理して、それ以外は理由付きで拒否します。`--cli-executable`の値は拒否時に案内するCLIの実行パスです。Codexは環境の既定シェルをフックへ引き継ぐため、CMDを明示して`call`をCMD内で実行します。登録パスにCMD再展開文字やPowerShellの展開文字（ドル記号・バッククォート）が含まれる場合は、書込み前に自動登録を拒否します。旧`--hook-script <script>`は互換引数として受理するだけで、PowerShell backendを起動しません。更新で配置済み旧backendを退役させる際は、製品バックアップを保全してCoreによるWindowsゴミ箱への削除を使います。
+
+hookは入口から9秒で判定を返します（期限を過ぎたら拒否）。Claude CodeのPreToolUseはhookに設定した`timeout`を超えると検査なしで実行されるため、`timeout`を短く設定する場合も30秒以上を推奨します。各起動の計時は`--config`と同じフォルダーの`.prunlet-hook-timing.<UTC曜日>.jsonl`に追記されます（コマンド本文は記録しません。形式は[フックの計時の記録](agents/hook-timing-log.md)）。
 
 | 入力 | 結果 |
 | --- | --- |

@@ -1,6 +1,6 @@
 //! 単純コマンドの判定表。POSIX・PowerShell・CMD のどの解析も、コマンド名と評価済みの引数をここへ渡す。
 //! 削除語の表は1つで、解釈系統ごとの別の表は持たない。
-use super::model::{Arg, Ctx, MAX_DEPTH, SENT, Stdin, Verdict, cat};
+use super::model::{Arg, Ctx, Interp, MAX_DEPTH, SENT, Stdin, Verdict, cat};
 use super::posix::{self, State, nested};
 use super::{cmd, ssh, wrap};
 
@@ -430,7 +430,123 @@ fn decide(cx: &mut Ctx, name: &Arg, args: &[Arg], stdin: &Stdin, depth: u32) -> 
     if same_exe(&n, cx.cli) {
         return Ok(());
     }
+    if base == "start" && cx.interp == Interp::Posix {
+        return posix_start(cx, args, stdin, depth);
+    }
     run_kind(cx, kind_of(&base), args, stdin, depth)
+}
+
+/// POSIX の `COMSPEC` への代入（前置代入・`export`・`env NAME=値`）が `cmd` 以外なら拒否する。
+/// `start` は `$COMSPEC` を実行するため、別のコマンドへ差し替えられると cmd の検査が意味を失う。
+/// 値が動的な場合も決められないため拒否する。
+pub fn check_comspec(cx: &Ctx, name: &str, value: Option<&str>) -> Verdict {
+    if !name.eq_ignore_ascii_case("COMSPEC") || value.is_some_and(is_cmd_exe) {
+        return Ok(());
+    }
+    cx.deny(
+        cat::DYN_BODY,
+        "C8",
+        format!("COMSPEC={}", value.unwrap_or("DYN")),
+    )
+}
+
+/// `COMSPEC` として許す値。`cmd`・`cmd.exe` の名前だけか、`Windows\System32\cmd.exe` の絶対パス
+/// （`./cmd`・`cmd.bat`・別の場所の `cmd.exe` は、実体を決められないため許さない）
+fn is_cmd_exe(v: &str) -> bool {
+    let n = norm_path(v);
+    matches!(n.as_str(), "cmd" | "cmd.exe") || n.ends_with(":/windows/system32/cmd.exe")
+}
+
+/// `read`・`printf -v`・`mapfile`・`declare -n` など、代入構文以外で変数を書き換える組み込みが
+/// `COMSPEC` を対象にしうるか（名前が動的な場合を含む）を拒否側で判定する（C8）
+pub fn check_comspec_builtin(cx: &Ctx, base: &str, args: &[Arg]) -> Verdict {
+    let is_opt = |a: &Arg| {
+        a.value
+            .as_deref()
+            .is_some_and(|v| v.starts_with('-') && v.len() > 1)
+    };
+    let is_comspec = |a: &Arg| {
+        a.value
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("COMSPEC"))
+    };
+    let deny = |t: &str| cx.deny(cat::DYN_BODY, "C8", format!("{base} {t}"));
+    match base {
+        "read" | "mapfile" | "readarray" | "getopts" => args
+            .iter()
+            .filter(|a| !is_opt(a))
+            .find(|a| is_comspec(a) || a.value.is_none())
+            .map_or(Ok(()), |a| deny(&a.raw)),
+        "printf" => {
+            let target = args
+                .iter()
+                .enumerate()
+                .find_map(|(i, a)| match a.value.as_deref() {
+                    Some("-v") => Some(args.get(i + 1).cloned().unwrap_or_default()),
+                    Some(v) if v.starts_with("-v") => Some(Arg::literal(&v[2..])),
+                    _ => None,
+                });
+            match target {
+                Some(t) if is_comspec(&t) || t.value.is_none() => deny(&t.raw),
+                _ => Ok(()),
+            }
+        }
+        "declare" | "typeset" | "local" | "export" | "readonly" => {
+            let nameref = matches!(base, "declare" | "typeset" | "local")
+                && args
+                    .iter()
+                    .filter_map(|a| a.value.as_deref())
+                    .any(|v| v.starts_with('-') && !v.starts_with("--") && v[1..].contains('n'));
+            if nameref {
+                return deny("-n");
+            }
+            if let Some(a) = args
+                .iter()
+                .filter(|a| !is_opt(a))
+                .find(|a| a.template.split('=').next().unwrap_or("").contains(SENT))
+            {
+                return deny(&a.raw);
+            }
+            check_comspec_words(cx, args)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 前置コマンドの `NAME=値` の語（`env COMSPEC=rm start …`）に `check_comspec` を当てる
+fn check_comspec_words(cx: &Ctx, words: &[Arg]) -> Verdict {
+    words.iter().try_for_each(|a| match a.value.as_deref() {
+        Some(t) => t
+            .split_once('=')
+            .map_or(Ok(()), |(k, v)| check_comspec(cx, k, Some(v))),
+        None => a
+            .template
+            .split_once('=')
+            .map_or(Ok(()), |(k, _)| check_comspec(cx, k, None)),
+    })
+}
+
+/// POSIX（Git Bash）の `start` は実体 `/usr/bin/start` で、`$COMSPEC //c start 引数…` を実行する。
+/// そのため Start-Process としては読まず、`start 全引数` を CMD の本文として検査する（C2・C3）。
+/// 標準入力が静的なら語を引数の末尾へ足し（`xargs start` で引数になる）、動的なら決められないため拒否する。
+/// 動的な引数は cmd がどう読むか決められないため C6 で拒否する。
+fn posix_start(cx: &mut Ctx, args: &[Arg], stdin: &Stdin, depth: u32) -> Verdict {
+    let mut body = std::iter::once("start")
+        .chain(args.iter().map(|a| a.template.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match stdin {
+        Stdin::Static(t) => {
+            body.push(' ');
+            body.push_str(&t.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+        Stdin::Dyn => body.push_str(&format!(" {SENT}")),
+        Stdin::None => {}
+    }
+    if body.contains(SENT) {
+        return cx.within(Interp::Cmd, |cx| cx.deny(cat::DYN_BODY, "C6", body.clone()));
+    }
+    cmd::check_body(cx, &body, depth + 1)
 }
 
 fn run_kind(cx: &mut Ctx, kind: Kind, args: &[Arg], stdin: &Stdin, depth: u32) -> Verdict {
@@ -596,6 +712,9 @@ fn check_wrapper(cx: &mut Ctx, spec: &Spec, args: &[Arg], stdin: &Stdin, depth: 
         Opts::SplitDyn => cx.deny(cat::DYN_BODY, "P3", "env -S"),
         Opts::Split(body) => posix::check_script(cx, &body, depth + 1, State::default()),
         Opts::Command { at, shell } => {
+            if spec.assigns {
+                check_comspec_words(cx, &args[..at])?;
+            }
             let head = &args[..(at + 1).min(args.len())];
             if spec.table {
                 nested::table(cx, args, stdin, depth, false)?
@@ -662,5 +781,98 @@ fn check_xargs(cx: &mut Ctx, args: &[Arg], stdin: &Stdin, depth: u32) -> Verdict
     {
         return cx.deny(cat::DELETE, "P10", format!("xargs {t}"));
     }
-    check_wrapper(cx, &XARGS, args, stdin, depth)
+    // xargs が標準入力・`-a` のファイルから足す語は、実行先の引数としても検査する。
+    // 実際の分割（空白・改行・NUL・引用符・`-I` の置換）は再現しきれないため、複数の読みを作り、
+    // どれかが拒否なら拒否する（本文を取る実行先でも、全体・行・語のどれで読まれても抜けない）
+    for reading in xargs_readings(args, stdin) {
+        check_wrapper(cx, &XARGS, &reading, stdin, depth)?;
+    }
+    Ok(())
+}
+
+/// 内容を静的に決められない xargs の入力語（番兵入り。本文を取る実行先は C6・P4 などで拒否される）
+fn xargs_dyn_item() -> Arg {
+    Arg {
+        value: None,
+        raw: "xargs-input".into(),
+        why: Some("xargs input".into()),
+        template: SENT.to_string(),
+        ..Default::default()
+    }
+}
+
+/// `-I`・`-i`・`--replace` の置換文字列
+fn xargs_replace(args: &[Arg]) -> Option<String> {
+    let vals: Vec<&str> = args.iter().map_while(|a| a.value.as_deref()).collect();
+    for (i, t) in vals.iter().enumerate() {
+        let hit = match *t {
+            "-I" => vals.get(i + 1).map(|s| s.to_string()),
+            "-i" | "--replace" => Some("{}".to_string()),
+            _ => t
+                .strip_prefix("--replace=")
+                .or_else(|| t.strip_prefix("-I"))
+                .filter(|r| !r.is_empty())
+                .map(str::to_string),
+        };
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    None
+}
+
+/// 入力を `-a`・`--arg-file` のファイルから読むか
+fn xargs_arg_file(args: &[Arg]) -> bool {
+    args.iter()
+        .filter_map(|a| a.value.as_deref())
+        .any(|t| t.starts_with("--arg-file") || (t.starts_with("-a") && !t.starts_with("--")))
+}
+
+/// 置換文字列を含む語に、入力1つを埋め込む（動的な入力なら動的な語になる）
+fn xargs_subst(a: &Arg, repl: &str, item: &Arg) -> Arg {
+    if !a.template.contains(repl) && !a.value.as_deref().is_some_and(|v| v.contains(repl)) {
+        return a.clone();
+    }
+    match item.value.as_deref() {
+        Some(v) => Arg::literal(&a.text().replace(repl, v)),
+        None => xargs_dyn_item(),
+    }
+}
+
+/// 1行ぶんを超える入力で全行を読み分けない上限（超えたら動的として扱う）
+const XARGS_MAX_LINES: usize = 32;
+
+/// xargs が実行先へ渡す引数列の読み。標準入力・`-a` が無ければ、渡された引数のまま
+fn xargs_readings(args: &[Arg], stdin: &Stdin) -> Vec<Vec<Arg>> {
+    let mut items: Vec<Arg> = vec![];
+    let mut dynamic = matches!(stdin, Stdin::Dyn) || xargs_arg_file(args);
+    let mut extra_words: Vec<Arg> = vec![];
+    if let Stdin::Static(t) = stdin {
+        let stripped = t.replace(['\'', '"'], "");
+        extra_words = stripped.split_whitespace().map(Arg::literal).collect();
+        for v in [t.as_str(), stripped.as_str()] {
+            items.push(Arg::literal(v.trim_end_matches(['\n', '\r'])));
+            let lines: Vec<&str> = v.split(['\n', '\0']).filter(|l| !l.is_empty()).collect();
+            dynamic |= lines.len() > XARGS_MAX_LINES;
+            items.extend(lines.into_iter().take(XARGS_MAX_LINES).map(Arg::literal));
+        }
+    }
+    if dynamic {
+        items.push(xargs_dyn_item());
+    }
+    if items.is_empty() {
+        return vec![args.to_vec()];
+    }
+    let repl = xargs_replace(args);
+    let mut out = vec![];
+    if !extra_words.is_empty() {
+        out.push([args, &extra_words[..]].concat());
+    }
+    for item in &items {
+        out.push([args, std::slice::from_ref(item)].concat());
+        if let Some(r) = &repl {
+            out.push(args.iter().map(|a| xargs_subst(a, r, item)).collect());
+        }
+    }
+    out
 }

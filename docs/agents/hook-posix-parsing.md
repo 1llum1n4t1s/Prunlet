@@ -39,5 +39,8 @@ POSIX本文の解析と、全系統が共有する判定表。入口と系統の
 | H1・H2 | 決まらないシェル入力、`ssh`先の削除語 |
 
 - 前置コマンド（`sudo`・`env`・`timeout`・`nice`・`setsid`・`busybox`・`wsl`など）はオプションを読み飛ばして実コマンドを再検査する。`watch`・`parallel`・`sudo -s`は本文を再検査、`at`・`batch`は標準入力を本文とする。
+- POSIXの`start`は実体`/usr/bin/start`が`$COMSPEC //c start 引数…`を実行するため、cmdの`start`文として読む。`start 全引数`をCMDの本文として[C2・C3](hook-cmd-rules.md)で検査し、動的な引数はC6で拒否する（`start-process`・`saps`とPowerShell・CMD系統の`start`は従来どおり）。標準入力が静的なら語を引数の末尾へ足して検査し、動的ならC6で拒否する。`xargs`は静的な標準入力の語を実行先の引数へ足して検査する（`echo 'd^el x' | xargs cmd //c`も拒否される）。
+- `xargs`の入力は実際の分割を再現しきれないため、語・入力全体・行（`-I`の置換を含む）の複数の読みを作り、どれかが拒否なら拒否する。入力が動的、または`-a`・`--arg-file`のときは番兵入りの動的語を足し、本文を取る実行先（`sh -c`・`cmd`・`start`など）を拒否する（`grep`など本文を取らない実行先は許可のまま）。
+- C8: `start`が実行する`$COMSPEC`を差し替えさせないため、POSIXで`COMSPEC`を`cmd`以外にする形を拒否する。詳細は[hook-cmd-rules.md](hook-cmd-rules.md)のC8。
 - パスのない`prunlet`は信頼しない（信頼は`--cli-executable`と一致するパスだけ）。
 - `ssh`先は系統を決められないため、引用・波括弧を外した形で削除語を字句検査する（`ri`・`rp`は除く）。素通しの例外はない。

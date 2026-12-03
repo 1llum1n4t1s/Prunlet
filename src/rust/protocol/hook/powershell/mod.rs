@@ -9,7 +9,7 @@ mod peer;
 #[cfg(test)]
 mod tests;
 
-pub use client::Client;
+pub use client::{Client, PsStats};
 #[cfg(test)]
 pub use client::{Trace, cold_lock};
 

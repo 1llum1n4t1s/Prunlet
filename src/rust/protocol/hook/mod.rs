@@ -3,7 +3,12 @@
 use super::bounded_input::read_to_end;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
-use std::{io, path::Path, sync::mpsc, time::Duration};
+use std::{
+    io::{self, Write},
+    path::Path,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 mod cmd;
 mod command;
@@ -14,14 +19,16 @@ mod powershell;
 #[cfg(test)]
 mod rules_tests;
 mod ssh;
+mod timing;
 mod wrap;
 
 use model::{Ctx, Interp, PsAnalyzer, PsRequest, Reason, Verdict, cat};
 use powershell::{Analyzer, Client};
+use timing::{Summary, Timing};
 
 /// 解析用スレッドのスタック量（深い入れ子でも溢れさせない）
 const STACK_BYTES: usize = 64 * 1024 * 1024;
-/// 判定全体の期限（POSIX・PowerShell 共通の入口の安全網）。PowerShell 解析の `TOTAL`（8秒）より長く、Codex のフックの期限（10秒）より短くし、期限切れは拒否で返す
+/// 判定全体の期限（POSIX・PowerShell 共通の入口の安全網。フックの入口 `run` から数え、HKLM・stdin の読取も含める）。PowerShell 解析の `TOTAL`（8秒）より長く、Codex のフックの期限（10秒）より短くし、期限切れは拒否で返す
 const DEADLINE: Duration = Duration::from_secs(9);
 
 /// 本文を読む系統
@@ -33,6 +40,15 @@ enum Mode {
 }
 
 impl Mode {
+    /// 計時の記録に書く系統の名前
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Posix => "posix",
+            Mode::Cmd => "cmd",
+            Mode::PowerShell => "powershell",
+        }
+    }
+
     fn interp(self) -> Interp {
         match self {
             Mode::Posix => Interp::Posix,
@@ -239,7 +255,8 @@ impl Job {
 }
 
 /// 大きなスタックの別スレッドで判定する。panic・スレッドの失敗・期限切れは拒否（P1）にする。
-fn guarded(job: Job) -> Verdict {
+/// `limit` は判定に使える残り時間（入口から `DEADLINE` までの残り）。2つ目の値は、期限切れで拒否したか
+fn guarded(job: Job, limit: Duration) -> (Verdict, bool) {
     let interp = job.mode.interp();
     let failure = |token: &str| {
         Err(Reason {
@@ -258,18 +275,36 @@ fn guarded(job: Job) -> Verdict {
             let _ = tx.send(outcome);
         });
     if spawned.is_err() {
-        return failure("analysis failed");
+        return (failure("analysis failed"), false);
     }
-    match rx.recv_timeout(DEADLINE) {
-        Ok(Ok(verdict)) => verdict,
-        Err(mpsc::RecvTimeoutError::Timeout) => failure("inspection deadline exceeded"),
-        _ => failure("analysis failed"),
+    match rx.recv_timeout(limit) {
+        Ok(Ok(verdict)) => (verdict, false),
+        Err(mpsc::RecvTimeoutError::Timeout) => (failure("inspection deadline exceeded"), true),
+        _ => (failure("analysis failed"), false),
     }
 }
 
-/// フックの入力を判定する。製品の入口（常駐の PowerShell 解析器は塩なしの1つ）
-fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
-    inspect_with(input, config, cli, Client::new(""), elevate::registered())
+/// フックの入力を判定する。製品の入口（常駐の PowerShell 解析器は塩なしの1つ）。
+/// 期限は入口（`started`）から数え、`elevate::registered()` の読取も含める
+fn inspect(
+    input: &Value,
+    config: &Path,
+    cli: &Path,
+    started: Instant,
+    summary: &mut Summary,
+) -> Result<Value> {
+    let begun = Instant::now();
+    let result = judge(
+        input,
+        config,
+        cli,
+        Client::new(""),
+        elevate::registered(),
+        started,
+        summary,
+    );
+    summary.inspect_ms = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+    result
 }
 
 /// 開発用の照合（`examples/hook_corpus.rs`）が読む拒否の内訳
@@ -312,7 +347,7 @@ pub fn dev_verdict(
         client: Client::new(salt),
         allow: Vec::new(),
     };
-    guarded(job).err().map(DevReject::from)
+    guarded(job, DEADLINE).0.err().map(DevReject::from)
 }
 
 /// T3: `command`と`cmd`が併存する場合、どちらをホストが実行するかはここで決められないため、存在する全てを検査する
@@ -334,13 +369,36 @@ fn commands_of(arguments: &Value) -> Result<Vec<String>> {
     Ok(commands)
 }
 
-/// T1: 対象のツールか。T2: 検査できない形は拒否。T3: `command`・`cmd` を両方検査
+/// `judge` の、計時の要約を使わない形（単体テスト用。期限はこの呼び出しから数える）
+#[cfg(test)]
 fn inspect_with(
     input: &Value,
     config: &Path,
     cli: &Path,
     client: Client,
     allow: Vec<String>,
+) -> Result<Value> {
+    judge(
+        input,
+        config,
+        cli,
+        client,
+        allow,
+        Instant::now(),
+        &mut Summary::default(),
+    )
+}
+
+/// T1: 対象のツールか。T2: 検査できない形は拒否。T3: `command`・`cmd` を両方検査。
+/// 判定の要約（道具・系統・結果・規則・期限切れ・常駐 pwsh の統計）を `summary` へ書く
+fn judge(
+    input: &Value,
+    config: &Path,
+    cli: &Path,
+    client: Client,
+    allow: Vec<String>,
+    started: Instant,
+    summary: &mut Summary,
 ) -> Result<Value> {
     if !input.is_object() {
         bail!("Hook input must be an object.");
@@ -349,10 +407,12 @@ fn inspect_with(
         .get("tool_name")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Hook tool_name must be a string."))?;
+    summary.tool = timing::tool_label(name);
     if !matches!(
         name,
         "Bash" | "exec_command" | "functions.exec_command" | "PowerShell"
     ) {
+        summary.verdict = "allow";
         return Ok(json!({}));
     }
     let arguments = input
@@ -361,17 +421,30 @@ fn inspect_with(
         .ok_or_else(|| anyhow::anyhow!("Hook tool_input must be an object."))?;
     let commands = commands_of(arguments)?;
     let shell = arguments.get("shell").and_then(Value::as_str);
+    let mode = mode_of(name, shell);
+    summary.mode = mode.label();
+    let stats = client.clone();
     let job = Job {
-        mode: mode_of(name, shell),
+        mode,
         commands,
         cli: cli.to_string_lossy().into_owned(),
         config: config.to_string_lossy().into_owned(),
         client,
         allow,
     };
-    match guarded(job) {
-        Ok(()) => Ok(json!({})),
-        Err(reason) => Ok(deny(&rejection_text(&reason, cli, config))),
+    // 入口からの残り時間で数える（HKLM・stdin の読取に使った分も差し引く）
+    let (verdict, deadline) = guarded(job, DEADLINE.saturating_sub(started.elapsed()));
+    summary.ps = stats.stats();
+    summary.deadline = deadline;
+    match verdict {
+        Ok(()) => {
+            summary.verdict = "allow";
+            Ok(json!({}))
+        }
+        Err(reason) => {
+            summary.rule = Some(reason.rule.to_owned());
+            Ok(deny(&rejection_text(&reason, cli, config)))
+        }
     }
 }
 
@@ -484,12 +557,11 @@ pub(crate) fn uninspectable_reason(error: &anyhow::Error) -> String {
 }
 
 /// 標準入力のフック入力を判定し、JSON を1行だけ出力する。どんな失敗でも終了コードは0（拒否の JSON を出す）
+/// 入口と終了の計時を `.prunlet-hook-timing.*.jsonl` へ記録する（失敗は無視。判定・出力・終了コードは変えない）
 pub fn run(config_path: &Path, cli_path: &Path) -> i32 {
-    let result = (|| -> Result<Value> {
-        let text = read_to_end(io::stdin().lock())?;
-        let input: Value = serde_json::from_str(&text)?;
-        inspect(&input, config_path, cli_path)
-    })();
+    let timing = Timing::begin(config_path);
+    let mut summary = Summary::default();
+    let result = read_and_inspect(config_path, cli_path, timing.started(), &mut summary);
     let output = match result {
         Ok(v) => v,
         Err(e) => {
@@ -498,7 +570,25 @@ pub fn run(config_path: &Path, cli_path: &Path) -> i32 {
         }
     };
     println!("{output}");
+    let _ = io::stdout().flush();
+    timing.end(&summary);
     0
+}
+
+/// stdin を読んで判定する。読取の時間と大きさ・ID を `summary` へ書く
+fn read_and_inspect(
+    config_path: &Path,
+    cli_path: &Path,
+    started: Instant,
+    summary: &mut Summary,
+) -> Result<Value> {
+    let reading = Instant::now();
+    let text = read_to_end(io::stdin().lock())?;
+    summary.stdin_ms = u64::try_from(reading.elapsed().as_millis()).unwrap_or(u64::MAX);
+    summary.bytes = text.len();
+    let input: Value = serde_json::from_str(&text)?;
+    summary.take_ids(&input);
+    inspect(&input, config_path, cli_path, started, summary)
 }
 
 #[cfg(test)]

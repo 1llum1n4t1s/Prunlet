@@ -26,7 +26,7 @@
 3系統は`command.rs`の判定表（削除語の表は1つ）を共有する。`wrap.rs`はラッパーの本文を対応する系統へ再帰させ、`ssh.rs`は`ssh`先を削除語の字句検査だけで拒否し、`model.rs`は拒否理由を持つ。
 
 - 拒否文は`Prunlet rejected this command: <category> (<規則ID>); detected token "<語>"; interpretation=<系統>.`で、形式は[連携手順](../integration.md#hookの検査範囲)。
-- 失敗（panic・期限切れ・入れ子超過・pwshなし）は拒否側。stdoutは常にJSON1行・終了コード0。
+- 失敗（panic・期限切れ・入れ子超過・pwshなし）は拒否側。stdoutは常にJSON1行・終了コード0。期限（9秒）はフックの入口から数え、計時は[フックの計時の記録](../agents/hook-timing-log.md)へ追記する。
 - 定型構文は一律には拒否せず、実行されうる語だけを判定し、静的に決まらない実行名・本文・標準入力は拒否する。
 - 本人が決めた規則: G1、cmd本文の動的値の拒否、W4・P6・S9、パスのない`prunlet`を信頼しないこと、SSHの素通しなし。
 

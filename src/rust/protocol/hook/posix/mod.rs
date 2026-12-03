@@ -6,7 +6,7 @@ pub mod nested;
 mod stdin;
 pub mod word;
 
-use super::command::{basename, check_command};
+use super::command::{basename, check_command, check_comspec, check_comspec_builtin};
 use super::model::{Arg, Ctx, Interp, MAX_DEPTH, MAX_NESTING, Reason, SENT, Stdin, Verdict, cat};
 use brace::expand_braces;
 use brush_parser::ast::*;
@@ -242,6 +242,7 @@ impl<'a, 'b> Walk<'a, 'b> {
     }
 
     fn for_clause(&mut self, f: &ForClauseCommand) -> Verdict {
+        check_comspec(self.cx, &f.variable_name, None)?;
         self.taint(&f.variable_name);
         self.nest(|w| {
             f.values.iter().flatten().try_for_each(|v| w.word(v))?;
@@ -327,6 +328,8 @@ impl<'a, 'b> Walk<'a, 'b> {
         match (&a.name, &a.value) {
             (AssignmentName::VariableName(_), AssignmentValue::Scalar(w)) => {
                 let arg = self.arg_of(&w.value)?;
+                // `start` が実行する `$COMSPEC` を cmd 以外へ差し替える代入は拒否する（C8）
+                check_comspec(self.cx, name, arg.value.as_deref())?;
                 if persist {
                     self.record(name, if a.append { None } else { arg.value });
                 }
@@ -495,6 +498,8 @@ impl<'a, 'b> Walk<'a, 'b> {
                 .collect();
             vars.iter().for_each(|v| self.taint(v));
         }
+        // 代入構文以外で `COMSPEC` を書き換えうる組み込み（C8）
+        check_comspec_builtin(self.cx, &base, &parts.args)?;
         if decl {
             return Ok(());
         }

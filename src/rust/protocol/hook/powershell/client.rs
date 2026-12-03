@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -34,11 +38,64 @@ enum Attempt {
     Failed,
 }
 
+/// 計時の記録（`hook::timing`）へ渡す、常駐 pwsh との通信の統計の写し
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsStats {
+    /// 要求の回数
+    pub calls: u32,
+    /// pwsh を起動した回数
+    pub spawned: u32,
+    /// パイプが混雑していて再試行した回数
+    pub busy: u32,
+    /// 要求にかかった時間の合計（ミリ秒）
+    pub ms: u64,
+    /// 最後の要求の結末
+    pub outcome: &'static str,
+}
+
+impl Default for PsStats {
+    fn default() -> PsStats {
+        PsStats {
+            calls: 0,
+            spawned: 0,
+            busy: 0,
+            ms: 0,
+            outcome: "none",
+        }
+    }
+}
+
+/// 結末の名前（`Stats::outcome` の添字）
+const OUTCOMES: [&str; 6] = [
+    "none",
+    "reply",
+    "failed",
+    "spawn_failed",
+    "connect_timeout",
+    "total_timeout",
+];
+const REPLY: u8 = 1;
+const FAILED: u8 = 2;
+const SPAWN_FAILED: u8 = 3;
+const CONNECT_TIMEOUT: u8 = 4;
+const TOTAL_TIMEOUT: u8 = 5;
+
+/// 複製した Client・判定のスレッドの間で共有する統計
+#[derive(Default)]
+struct Stats {
+    calls: AtomicU32,
+    spawned: AtomicU32,
+    busy: AtomicU32,
+    ms: AtomicU64,
+    outcome: AtomicU8,
+}
+
 #[derive(Clone)]
 pub struct Client {
     pipe: String,
     idle_secs: u32,
     program: String,
+    stats: Arc<Stats>,
 }
 
 impl Client {
@@ -54,6 +111,23 @@ impl Client {
             pipe: format!("prunlet-psast-{}-{}", account_id(), &hash[..16]),
             idle_secs,
             program: "pwsh".into(),
+            stats: Arc::default(),
+        }
+    }
+
+    /// これまでの通信の統計の写し
+    pub fn stats(&self) -> PsStats {
+        let s = &self.stats;
+        let outcome = OUTCOMES
+            .get(usize::from(s.outcome.load(Ordering::Relaxed)))
+            .copied()
+            .unwrap_or("none");
+        PsStats {
+            calls: s.calls.load(Ordering::Relaxed),
+            spawned: s.spawned.load(Ordering::Relaxed),
+            busy: s.busy.load(Ordering::Relaxed),
+            ms: s.ms.load(Ordering::Relaxed),
+            outcome,
         }
     }
 
@@ -86,34 +160,55 @@ impl Client {
         self.run(code, sentinel, Some(trace))
     }
 
-    fn run(&self, code: &str, sentinel: bool, mut trace: Option<&mut Trace>) -> Option<String> {
+    /// 統計を更新しながら `exchange_loop` を行う
+    fn run(&self, code: &str, sentinel: bool, trace: Option<&mut Trace>) -> Option<String> {
+        let begun = Instant::now();
+        self.stats.calls.fetch_add(1, Ordering::Relaxed);
+        let (reply, outcome) = self.exchange_loop(code, sentinel, trace);
+        let took = u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.stats.ms.fetch_add(took, Ordering::Relaxed);
+        self.stats.outcome.store(outcome, Ordering::Relaxed);
+        reply
+    }
+
+    /// 応答（または None）と、結末の番号を返す
+    fn exchange_loop(
+        &self,
+        code: &str,
+        sentinel: bool,
+        mut trace: Option<&mut Trace>,
+    ) -> (Option<String>, u8) {
         let line = format!("{}\n", serde_json::json!({"code": code, "sent": sentinel}));
         let start = Instant::now();
         let mut spawned_at: Option<Instant> = None;
         while start.elapsed() < TOTAL {
             match self.attempt(&line, TOTAL - start.elapsed(), &mut trace) {
-                Attempt::Reply(r) => return Some(r),
-                Attempt::Failed => return None,
+                Attempt::Reply(r) => return (Some(r), REPLY),
+                Attempt::Failed => return (None, FAILED),
                 Attempt::Absent => {
                     if spawned_at.is_none() {
                         // pwsh が無いなど起動できないときは、CONNECT まで待たずに拒否する
                         if !self.spawn(&mut trace) {
-                            return None;
+                            return (None, SPAWN_FAILED);
                         }
+                        self.stats.spawned.fetch_add(1, Ordering::Relaxed);
                         spawned_at = Some(Instant::now());
                     }
                     let at = spawned_at.unwrap_or_else(Instant::now);
                     if at.elapsed() > CONNECT {
                         note(&mut trace, || "CONNECT の期限切れ".into());
-                        return None;
+                        return (None, CONNECT_TIMEOUT);
                     }
                 }
-                Attempt::Busy => note(&mut trace, || "connect: busy".into()),
+                Attempt::Busy => {
+                    self.stats.busy.fetch_add(1, Ordering::Relaxed);
+                    note(&mut trace, || "connect: busy".into());
+                }
             }
             std::thread::sleep(RETRY);
         }
         note(&mut trace, || "TOTAL の期限切れ".into());
-        None
+        (None, TOTAL_TIMEOUT)
     }
 
     /// pwsh を切り離して起動する。標準入出力は null。起動できたかを返す
