@@ -12,6 +12,7 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 
 - ユーザー限定のパイプ`prunlet-psast-<SID>-<hash>`へ1行送って1行受ける。常駐がなければCREATE_NO_WINDOWだけで切り離して起動し、標準入出力は継承しない（フックのstdoutが閉じなくなるため）。作業フォルダーは固定（Windowsはシステムフォルダー、Unixは`/`）。
 - 接続ごとにサーバーのユーザーSID（Unixは相手のuid）が自分と一致するか確かめ、違えば`S11`。同じユーザーの偽サーバーは防げないが、`pwsh -File`は元々検査しないため新たな抜け道ではない（本人の判断）。
+- Unixでは、idle終了で残ったソケット（`ECONNREFUSED`）を未起動として扱い、再起動する（新しいpwshの.NETが古いソケットを消してからbindする）。
 - 10分無要求で自己終了。1要求5秒（接続3・応答2）、入口の安全網6秒。pwshなし・期限切れ・不正応答は`S11`で、PowerShell解析が要る入力だけを拒否する。
 
 ## 規則表

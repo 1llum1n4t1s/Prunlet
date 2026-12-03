@@ -312,8 +312,10 @@ fn connect(pipe: &str) -> Result<Stream, Attempt> {
     let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
     let path = std::path::Path::new(&dir).join(format!("CoreFxPipe_{pipe}"));
     Stream::connect(path).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => Attempt::Absent,
-        ErrorKind::ConnectionRefused | ErrorKind::WouldBlock => Attempt::Busy,
+        // idle終了した常駐はソケットのファイルを残すため、接続拒否は未起動として扱う。
+        // 新しく起動したpwshの.NETは古いソケットを消してからbindするので、再起動できる
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => Attempt::Absent,
+        ErrorKind::WouldBlock => Attempt::Busy,
         _ => Attempt::Failed,
     })
 }

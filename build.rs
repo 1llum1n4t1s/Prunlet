@@ -44,8 +44,14 @@ fn generate_hook_rule_tests() {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
         assert!(valid, "invalid hook rule id: {id}");
         assert!(seen.insert(id.to_owned()), "duplicate hook rule id: {id}");
+        // `os`は任意。"windows"の行はWindowsの読み方でしか成り立たない期待値なので、Windowsでだけ生成する（ignoreにはしない）
+        let cfg = match row.get("os") {
+            None => "",
+            Some(v) if v.as_str() == Some("windows") => "#[cfg(windows)]\n",
+            Some(other) => panic!("unknown os in hook rules.json row {id}: {other}"),
+        };
         code.push_str(&format!(
-            "#[test]\nfn {id}() {{\n    run_row({index});\n}}\n"
+            "{cfg}#[test]\nfn {id}() {{\n    run_row({index});\n}}\n"
         ));
     }
     fs::write(

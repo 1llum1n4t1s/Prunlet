@@ -506,11 +506,20 @@ mod mode_tests {
             "sh",
             "zsh",
             "/bin/zsh",
-            r"C:\Program Files\Git\bin\bash.exe",
+            "C:/Program Files/Git/bin/bash.exe",
         ] {
             assert_eq!(pick(shell, true, true), Mode::Posix, "{shell}");
             assert_eq!(pick(shell, true, false), Mode::Cmd, "{shell}");
         }
+    }
+
+    /// `\`区切りのパスは、実行OSがWindowsのときだけ`file_stem`が分解できる
+    #[cfg(windows)]
+    #[test]
+    fn windows_posix_shell_accepts_backslash_path() {
+        let shell = r"C:\Program Files\Git\bin\bash.exe";
+        assert_eq!(pick(shell, true, true), Mode::Posix);
+        assert_eq!(pick(shell, true, false), Mode::Cmd);
     }
 
     /// Windows 以外は従来どおり（探索の結果にかかわらず POSIX）。PowerShell・CMD・未知の名前も探索に依存しない
@@ -531,11 +540,27 @@ mod mode_tests {
             mode_with("Bash", Some("cmd"), true, &|_| false),
             Mode::Posix
         );
+        assert_eq!(
+            mode_with("exec_command", None, false, &|_| false),
+            Mode::Posix
+        );
     }
 
     /// 探索する名前は、パス・拡張子を外した正規の名前（`C:\x\bash.exe` なら `bash`）
     #[test]
     fn search_uses_the_canonical_name() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = |name: &str| {
+            seen.borrow_mut().push(name.to_string());
+            true
+        };
+        mode_with("exec_command", Some("C:/x/bash.exe"), true, &record);
+        assert_eq!(*seen.borrow(), ["bash"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn search_uses_the_canonical_name_of_backslash_path() {
         let seen = std::cell::RefCell::new(Vec::new());
         let record = |name: &str| {
             seen.borrow_mut().push(name.to_string());
