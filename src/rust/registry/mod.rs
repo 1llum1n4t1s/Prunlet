@@ -870,13 +870,14 @@ fn scan_member_exists(store: &storage::Store, name: &str) -> Result<bool> {
     }
     storage::exists(&store.root.join(name))
 }
-#[cfg(windows)]
 /// `scan`の戻り値。件数・評価済みか・（名前, 時刻）の一覧。
+#[cfg(windows)]
 type ScanOutcome = (
     u64,
     bool,
     Vec<(String, chrono::DateTime<chrono::FixedOffset>)>,
 );
+#[cfg(windows)]
 fn scan(store: &storage::Store, apply: bool, warnings: &mut Vec<String>) -> Result<ScanOutcome> {
     let mut bytes = 0u64;
     let mut known = true;
