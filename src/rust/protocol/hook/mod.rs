@@ -1,33 +1,336 @@
+//! PreToolUse フックの入口。ツールの入力（T1〜T8）を、判定する系統（POSIX・CMD・PowerShell）へ振り分ける。
+//! 判定は 64 MiB スタックの別スレッドで、panic を捕まえ、全体の期限つきで走らせる。失敗・期限切れはすべて拒否にする。
 use super::bounded_input::read_to_end;
 use anyhow::{Result, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use regex::Regex;
 use serde_json::{Value, json};
-use std::{borrow::Cow, io, path::Path, sync::LazyLock};
+use std::{io, path::Path, sync::mpsc, time::Duration};
 
-mod heredoc;
-mod inspector;
-mod lexer;
-mod names;
-mod shell_helpers;
-mod sinks;
-mod subexpr;
+mod cmd;
+mod command;
+mod model;
+mod posix;
+mod powershell;
 #[cfg(test)]
-mod tests;
-mod token;
-mod words;
+mod rules_tests;
+mod ssh;
+mod wrap;
 
-use heredoc::*;
-use inspector::Inspector;
-use lexer::*;
-use names::*;
-use shell_helpers::*;
-use sinks::*;
-use subexpr::*;
-use token::*;
-use words::*;
+use model::{Ctx, Interp, PsAnalyzer, PsRequest, Reason, Verdict, cat};
+use powershell::{Analyzer, Client};
 
+/// 解析用スレッドのスタック量（深い入れ子でも溢れさせない）
+const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// 判定全体の期限。Claude Code のフックの期限（10秒）より前に、拒否で返す
+const DEADLINE: Duration = Duration::from_secs(6);
+
+/// 本文を読む系統
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+impl Mode {
+    fn interp(self) -> Interp {
+        match self {
+            Mode::Posix => Interp::Posix,
+            Mode::Cmd => Interp::Cmd,
+            Mode::PowerShell => Interp::PowerShell,
+        }
+    }
+}
+
+/// shell の名前から系統を引く表。Codex の `detect_shell_type`（codex-rs/shell-command/src/shell_detect.rs）と同じ照合にする。
+/// 大文字小文字・空白・ピリオドは正規化せず、完全一致のあとに `file_stem`（場所と拡張子）を外した名前で再び照合する
+fn shell_name(shell: &str) -> Option<&'static str> {
+    match shell {
+        "pwsh" => Some("pwsh"),
+        "powershell" => Some("powershell"),
+        "cmd" => Some("cmd"),
+        "bash" => Some("bash"),
+        "sh" => Some("sh"),
+        "zsh" => Some("zsh"),
+        _ => {
+            let stem = Path::new(shell).file_stem()?.to_str()?;
+            if Path::new(stem) == Path::new(shell) {
+                None
+            } else {
+                shell_name(stem)
+            }
+        }
+    }
+}
+
+/// Codex が `get_shell_path` で POSIX 系の実行ファイルを探すときの代替の場所（PATH にない場合）。
+/// Windows では `/bin/bash` などは現在のドライブの直下を指す
+fn fallback_paths(name: &str) -> &'static [&'static str] {
+    match name {
+        "bash" => &["/bin/bash", "/usr/bin/bash"],
+        "sh" => &["/bin/sh"],
+        "zsh" => &["/bin/zsh"],
+        _ => &[],
+    }
+}
+
+/// PATHEXT の解析。`which` 8.0.0 の `parse_path_ext` と同じく、`.` で始まる項目だけを使い、未設定（Unicode でない値を含む）なら補わず空にする
+fn parse_path_ext(pathext: Option<&str>) -> Vec<&str> {
+    pathext.map_or_else(Vec::new, |v| {
+        v.split(';').filter(|e| e.starts_with('.')).collect()
+    })
+}
+
+/// `which` 8.0.0 の `has_executable_extension`。拡張子が PATHEXT のどれかに（大文字小文字を区別せず）当たるか
+fn has_executable_extension(p: &Path, exts: &[&str]) -> bool {
+    let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    exts.iter().any(|e| ext.eq_ignore_ascii_case(&e[1..]))
+}
+
+/// 1つの場所 `dir` での候補。`which` と同じく、名前そのもの、続けて（名前が PATHEXT の拡張子で終わらないときだけ）PATHEXT の各拡張子を足したものの順
+fn shell_candidates(dir: &Path, name: &str, exts: &[&str]) -> Vec<std::path::PathBuf> {
+    let base = dir.join(name);
+    let mut out = vec![base.clone()];
+    if !has_executable_extension(&base, exts) {
+        out.extend(exts.iter().map(|ext| dir.join(format!("{name}{ext}"))));
+    }
+    out
+}
+
+/// 実行ファイル `name` を PATH（PATHEXT 込み）と Codex の代替の場所から探す。
+/// 探索と判定は `which` 8.0.0 の Windows の規則に合わせる。候補は `exists`（ファイルまたはシンボリックリンクか）で絞り、
+/// 拡張子のある候補は存在だけで実行可能とみなし、拡張子のない候補は `is_binary`（`GetBinaryTypeW` に当たる）で実行可能かを問う。
+/// 注入点（実ファイルに依存させない）は `exists`・`is_binary`。
+/// 既知の差: `which` が行う、PATH の空の項目（作業フォルダーで探す）と、先頭の `~` の展開は写さない
+/// （フックの作業フォルダーが Codex のものと同じとは限らないため）。
+/// モデルが与えた shell のパスそのものは見ない（Codex の `get_shell_by_model_provided_path` も、パスを系統の判定にだけ使い、実行ファイルは探し直す）
+fn find_shell(
+    name: &str,
+    path: &std::ffi::OsStr,
+    pathext: Option<&str>,
+    exists: &dyn Fn(&Path) -> bool,
+    is_binary: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let exts = parse_path_ext(pathext);
+    let valid = |p: &Path| exists(p) && (p.extension().is_some() || is_binary(p));
+    let in_path = std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| shell_candidates(&dir, name, &exts).iter().any(|p| valid(p)));
+    in_path || fallback_paths(name).iter().any(|p| exists(Path::new(p)))
+}
+
+/// `which` の Windows の `exists`: シンボリックリンクをたどらず、ファイルまたはシンボリックリンクなら真
+#[cfg(not(test))]
+fn path_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() || m.is_symlink())
+}
+
+/// `which` の Windows の `is_valid_executable`: `GetBinaryTypeW` が成功すれば実行可能（Windows 以外では実行ビットの代わりにファイルかで見る）
+#[cfg(all(not(test), windows))]
+fn is_binary_executable(p: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = p
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut kind = 0u32;
+    // SAFETY: `wide` は NUL 終端、`kind` は有効な書き込み先
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetBinaryTypeW(wide.as_ptr(), &mut kind) != 0
+    }
+}
+
+#[cfg(all(not(test), not(windows)))]
+fn is_binary_executable(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// フックのプロセスの PATH・PATHEXT で POSIX 系の shell の実行ファイルが見つかるか。
+/// 単体テストの生成テスト（規則表）では、環境で結果が揺れないよう「見つかる」に固定する（Git Bash が PATH にある前提）。
+/// 実プロセスの検証（`Verify-HookParsing.ps1`）は、PATH へ空の `bash.exe`・`sh.exe`・`zsh.exe` を置いた場所を足して同じ前提にする
+#[cfg(not(test))]
+fn shell_on_path(name: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // 未設定でも補わない（`which` は補わず、Codex も補わない探索になる）
+    let pathext = std::env::var("PATHEXT").ok();
+    find_shell(
+        name,
+        &path,
+        pathext.as_deref(),
+        &path_exists,
+        &is_binary_executable,
+    )
+}
+
+#[cfg(test)]
+fn shell_on_path(_name: &str) -> bool {
+    true
+}
+
+/// T4〜T8: 道具と shell から、本文を読む系統を入口で1つだけ決める。
+/// PowerShell ツールは PowerShell、Bash ツールは POSIX。`exec_command` は shell の名前の表に従い、
+/// 未指定なら OS の既定（Windows は PowerShell、それ以外は POSIX）、未知の名前なら Windows は CMD、それ以外は POSIX にする。
+/// Windows で名前が POSIX 系（bash・sh・zsh）に当たったときは、Codex と同じくその実行ファイルを探し、見つからなければ
+/// Codex の最後の代替（`cmd.exe`）と同じく CMD で読む（解決できない・判断できない場合は CMD に倒す）。
+fn mode_of(tool: &str, shell: Option<&str>) -> Mode {
+    mode_with(tool, shell, cfg!(windows), &shell_on_path)
+}
+
+/// `mode_of` の本体。OS と実行ファイルの探索を注入できる形にして、単体テストで実ファイルシステムに依存させない
+fn mode_with(tool: &str, shell: Option<&str>, windows: bool, found: &dyn Fn(&str) -> bool) -> Mode {
+    match (tool, shell) {
+        ("PowerShell", _) => Mode::PowerShell,
+        ("Bash", _) => Mode::Posix,
+        (_, None) if windows => Mode::PowerShell,
+        (_, Some(s)) => match shell_name(s) {
+            Some("pwsh" | "powershell") => Mode::PowerShell,
+            Some("cmd") => Mode::Cmd,
+            Some(posix) if windows && !found(posix) => Mode::Cmd,
+            Some(_) => Mode::Posix,
+            None if windows => Mode::Cmd,
+            None => Mode::Posix,
+        },
+        _ => Mode::Posix,
+    }
+}
+
+/// 判定の仕事。別スレッドへ渡すため、所有する値だけを持つ
+struct Job {
+    mode: Mode,
+    commands: Vec<String>,
+    cli: String,
+    config: String,
+    client: Client,
+}
+
+impl Job {
+    /// 本文のどれかが拒否なら、その拒否を返す（T3: `command` と `cmd` の両方）
+    fn run(self) -> Verdict {
+        self.commands.iter().try_for_each(|src| self.read_as(src))
+    }
+
+    /// 決めた系統の外部の解析器（POSIX は brush-parser、PowerShell は常駐の Parser）で本文を判定する
+    fn read_as(&self, src: &str) -> Verdict {
+        let mut analyzer = Analyzer::new(self.client.clone(), &self.cli, &self.config);
+        match self.mode {
+            Mode::PowerShell => analyzer.analyze(
+                &PsRequest {
+                    code: src,
+                    sentinel: false,
+                },
+                0,
+            ),
+            Mode::Cmd => {
+                let mut cx = Ctx::new(&self.cli, &mut analyzer, Interp::Cmd);
+                cmd::check_body(&mut cx, src, 0)
+            }
+            Mode::Posix => {
+                let mut cx = Ctx::new(&self.cli, &mut analyzer, Interp::Posix);
+                posix::check(&mut cx, src)
+            }
+        }
+    }
+}
+
+/// 大きなスタックの別スレッドで判定する。panic・スレッドの失敗・期限切れは拒否（P1）にする。
+fn guarded(job: Job) -> Verdict {
+    let interp = job.mode.interp();
+    let failure = |token: &str| {
+        Err(Reason {
+            category: cat::SYNTAX,
+            rule: "P1",
+            token: token.into(),
+            interp,
+            node: String::new(),
+        })
+    };
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        return failure("analysis failed");
+    }
+    match rx.recv_timeout(DEADLINE) {
+        Ok(Ok(verdict)) => verdict,
+        Err(mpsc::RecvTimeoutError::Timeout) => failure("inspection deadline exceeded"),
+        _ => failure("analysis failed"),
+    }
+}
+
+/// フックの入力を判定する。製品の入口（常駐の PowerShell 解析器は塩なしの1つ）
 fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
+    inspect_with(input, config, cli, Client::new(""))
+}
+
+/// 開発用の照合（`examples/hook_corpus.rs`）が読む拒否の内訳
+#[doc(hidden)]
+pub struct DevReject {
+    pub category: &'static str,
+    pub rule: &'static str,
+    pub token: String,
+    pub node: String,
+    pub interp: &'static str,
+}
+
+impl From<Reason> for DevReject {
+    fn from(r: Reason) -> DevReject {
+        DevReject {
+            category: r.category,
+            rule: r.rule,
+            token: r.token,
+            node: r.node,
+            interp: r.interp.label(),
+        }
+    }
+}
+
+/// 開発用の照合入口。製品の経路は使わない。入口と同じ判定（`mode_of`・期限・panic の扱い）を、塩つきの常駐で行い、拒否の内訳を返す。
+#[doc(hidden)]
+pub fn dev_verdict(
+    tool: &str,
+    shell: Option<&str>,
+    command: &str,
+    config: &Path,
+    cli: &Path,
+    salt: &str,
+) -> Option<DevReject> {
+    let job = Job {
+        mode: mode_of(tool, shell),
+        commands: vec![command.to_owned()],
+        cli: cli.to_string_lossy().into_owned(),
+        config: config.to_string_lossy().into_owned(),
+        client: Client::new(salt),
+    };
+    guarded(job).err().map(DevReject::from)
+}
+
+/// T3: `command`と`cmd`が併存する場合、どちらをホストが実行するかはここで決められないため、存在する全てを検査する
+fn commands_of(arguments: &Value) -> Result<Vec<String>> {
+    let mut commands = Vec::new();
+    for key in ["command", "cmd"] {
+        if let Some(value) = arguments.get(key) {
+            commands.push(
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Hook command must be a string."))?
+                    .to_owned(),
+            );
+        }
+    }
+    if commands.is_empty() {
+        bail!("Hook command must be a string.");
+    }
+    Ok(commands)
+}
+
+/// T1: 対象のツールか。T2: 検査できない形は拒否。T3: `command`・`cmd` を両方検査
+fn inspect_with(input: &Value, config: &Path, cli: &Path, client: Client) -> Result<Value> {
     if !input.is_object() {
         bail!("Hook input must be an object.");
     }
@@ -35,96 +338,95 @@ fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
         .get("tool_name")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Hook tool_name must be a string."))?;
-    if !matches!(name, "Bash" | "exec_command" | "functions.exec_command") {
+    if !matches!(
+        name,
+        "Bash" | "exec_command" | "functions.exec_command" | "PowerShell"
+    ) {
         return Ok(json!({}));
     }
     let arguments = input
         .get("tool_input")
         .filter(|v| v.is_object())
         .ok_or_else(|| anyhow::anyhow!("Hook tool_input must be an object."))?;
-    // `command`と`cmd`が併存する場合、どちらをホストが実行するかはここで決められないため、
-    // 存在する全てを検査する（どれかが拒否対象なら拒否）。片方だけの入力の挙動は従来どおり。
-    let mut commands = Vec::new();
-    for key in ["command", "cmd"] {
-        if let Some(value) = arguments.get(key) {
-            commands.push(
-                value
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Hook command must be a string."))?,
-            );
-        }
-    }
-    if commands.is_empty() {
-        bail!("Hook command must be a string.");
-    }
-    let mode = if name != "Bash" {
-        arguments
-            .get("shell")
-            .and_then(Value::as_str)
-            .and_then(|s| shell(&leaf(s)))
-    } else {
-        None
+    let commands = commands_of(arguments)?;
+    let shell = arguments.get("shell").and_then(Value::as_str);
+    let job = Job {
+        mode: mode_of(name, shell),
+        commands,
+        cli: cli.to_string_lossy().into_owned(),
+        config: config.to_string_lossy().into_owned(),
+        client,
     };
-    let mut detected = None;
-    for command in commands {
-        let mut inspection = Inspector {
-            admin_cli: cli.to_string_lossy().into_owned(),
-            admin_config: config.to_string_lossy().into_owned(),
-            shell_unspecified: name != "Bash" && mode.is_none(),
-            ..Inspector::default()
-        };
-        if inspection
-            .contains(command, 0, mode, false)
-            .map_err(|e| anyhow::Error::new(CommandSyntax(e.to_string())))?
-        {
-            detected = Some(inspection);
-            break;
-        }
+    match guarded(job) {
+        Ok(()) => Ok(json!({})),
+        Err(reason) => Ok(deny(&rejection_text(&reason, cli, config))),
     }
-    let Some(inspection) = detected else {
-        return Ok(json!({}));
-    };
-    // 単独EncodedCommandは復号本文をPowerShellとして確定検査しているため、
-    // shell不明時の候補注記とEncodedCommandへの変換案内を付けない。
-    let standalone_encoded = inspection.standalone_encoded;
-    let deletion = inspection.deletion;
-    let cmd_rule = inspection.cmd_rule;
-    let mut reason = inspection.detection.unwrap_or_else(|| {
-        "Prunlet rejected this command because an invocation could not be safely classified.".into()
-    });
+}
+
+/// 削除として拒否した区分か（CLI の使い方を長く案内する）。それ以外は検査の限界で、短く案内する
+fn is_deletion(category: &str) -> bool {
+    [
+        cat::DELETE,
+        cat::REGISTRY,
+        cat::G1,
+        cat::SSH,
+        cat::GLOB,
+        cat::PS_METHOD,
+        cat::PS_ELEVATE,
+    ]
+    .contains(&category)
+}
+
+/// 拒否の理由文。先頭は `Reason::message()`（区分・語・解釈系統）で、続けて CLI の使い方を添える
+fn rejection_text(reason: &Reason, cli: &Path, config: &Path) -> String {
+    let mut text = reason.message();
     let executable = cli.to_string_lossy();
     let config = config.to_string_lossy();
     // 削除命令を検知していない拒否（構文を静的に検査できない場合）は、削除の手順を長く添えても
     // 役に立たず、拒否のたびに大量の文脈を消費する。原因と書き換えの方向だけを短く返す。
-    if !deletion {
-        if mode.is_none() && cfg!(windows) && !standalone_encoded {
-            reason.push_str(" Shell metadata is missing or unsupported; this is a candidate interpretation, not a confirmed local deletion.");
-        }
-        reason.push_str(&format!(
-            " The hook did not execute the command. This is an inspection limit, not a detected deletion: rewrite the command without that construct (for example, run the logic from a script file). For authorized deletions use the installed Prunlet CLI: {} --config {} delete --paths-file <absolute-json-file>.",
-            cli_quote(&executable),
-            cli_quote(&config)
-        ));
-        // CMD-R6〜R11の拒否は、cmd.exeが読み直す文字列を保守的に読む規則による。直し方を添える。
-        if cmd_rule {
-            reason.push_str(" This rejection comes from the CMD interpretation rules, which accept only simple forms of text that cmd.exe re-reads (nested cmd /c, for /f command sets, start, .bat/.cmd files). Keep deletions on the Prunlet CLI and run other Windows operations from PowerShell (the PowerShell tool, or exec_command with shell=pwsh).");
-        }
-        reason.push_str(setup_hint(cli));
-        return Ok(deny(&reason));
+    if !is_deletion(reason.category) {
+        text.push_str(&inspection_limit_text(reason, &executable, &config));
+        text.push_str(setup_hint(cli));
+        return text;
     }
-    if mode.is_none() && cfg!(windows) && !standalone_encoded {
-        reason.push_str(" Shell metadata is missing or unsupported; this is a candidate interpretation, not a confirmed local deletion. Quoted search text or remote script data may be interpreted as command syntax. If the host forwards the tool as Bash without shell metadata, setting exec_command.shell alone cannot resolve this ambiguity. For an authorized SSH script sent from PowerShell, encode the entire local PowerShell script as UTF-16LE Base64 and submit the standalone form pwsh -NoProfile -EncodedCommand <base64>. The hook decodes and inspects that script; it does not exempt SSH names or remote deletion targets from inspection. See docs/integration.md for the supported form.");
-    }
-    if cfg!(windows) {
-        reason.push_str(&format!(" The hook did not execute the command. The following CLI guidance applies only to authorized Windows deletion targets. For explicitly authorized targets, use the installed Prunlet CLI from the start with shell=cmd.exe and login=false: {} --config {} delete --paths-file <absolute-json-file>; for registry keys/values use {} --config {} registry-delete --view <32|64> [--value-name <literal-name> | --value-name=] [--recursive] -- <registry-key-path>. File and folder deletions have no Prunlet operation record. Normally restore recycled items using Windows Recycle Bin; a file or folder Windows reports as too large may instead be permanently deleted. Dry-run cannot predict the final disposition. Keep registry operationId and use registry-restore <operationId>. On hosts supporting exec_command sandbox permissions, request sandbox_permissions=\"require_escalated\" from the first real file deletion because Recycle Bin access may be restricted. This is a formal host permission request, not Windows UAC or administrator elevation. A dry-run does not prove real-operation permissions. Existing host approvals and policies still apply. Do not retry a policy-rejected target through another route or automatically resend a failed deletion; check uncertain file results using the source and Windows Recycle Bin; reconcile registry results using registry-reconcile <operationId> before deciding next steps.",cli_quote(&executable),cli_quote(&config),cli_quote(&executable),cli_quote(&config)));
-    } else if cfg!(target_os = "linux") {
-        reason.push_str(&format!(" The hook did not execute the command. For explicitly authorized local Linux targets use the installed Prunlet CLI: {} --config {} delete --paths-file <absolute-json-file>. Items move to the freedesktop home Trash on the same mount. Existing host approvals and policies still apply. Do not resend ambiguous deletion; inspect the source and Trash.", cli_quote(&executable), cli_quote(&config)));
-    } else {
-        reason.push_str(&format!(" The hook did not execute the command. For explicitly authorized local macOS targets use the installed native Prunlet CLI: {} --config {} delete --paths-file <absolute-json-file>. Files normally go to macOS Trash without Prunlet operation records. On macOS, delete-queue waits only for cooperating processes that hold an advisory flock; merely opening a file or mapping a dylib does not delay deletion. Registry operations are Windows-only and are unsupported on macOS. SSH names and remote script text do not bypass inspection. Existing host approvals and policies still apply. Do not resend failed or ambiguous deletion; inspect the source and Trash.",cli_quote(&executable),cli_quote(&config)));
-    }
-    reason.push_str(setup_hint(cli));
-    Ok(deny(&reason))
+    text.push_str(&deletion_guidance(&executable, &config));
+    text.push_str(setup_hint(cli));
+    text
 }
+
+/// 検査の限界による拒否に添える短い案内
+fn inspection_limit_text(reason: &Reason, executable: &str, config: &str) -> String {
+    let mut text = String::new();
+    text.push_str(&format!(
+        " The hook did not execute the command. This is an inspection limit, not a detected deletion: rewrite the command without that construct (for example, run the logic from a script file). For authorized deletions use the installed Prunlet CLI: {} --config {} delete --paths-file <absolute-json-file>.",
+        cli_quote(executable),
+        cli_quote(config)
+    ));
+    // CMD の拒否は、cmd.exeが読み直す文字列を保守的に読む規則による。直し方を添える。
+    if matches!(reason.category, cat::CMD_META | cat::REINTERPRET) {
+        text.push_str(" This rejection comes from the CMD interpretation rules, which accept only simple forms of text that cmd.exe re-reads (nested cmd /c, for /f command sets, start, .bat/.cmd files). Keep deletions on the Prunlet CLI and run other Windows operations from PowerShell (the PowerShell tool, or exec_command with shell=pwsh).");
+    }
+    text
+}
+
+/// 削除を検知した拒否に添える、OS ごとの Prunlet CLI の案内
+fn deletion_guidance(executable: &str, config: &str) -> String {
+    let (e, c) = (cli_quote(executable), cli_quote(config));
+    if cfg!(windows) {
+        format!(
+            " The hook did not execute the command. The following CLI guidance applies only to authorized Windows deletion targets. For explicitly authorized targets, use the installed Prunlet CLI from the start with shell=cmd.exe and login=false: {e} --config {c} delete --paths-file <absolute-json-file>; for registry keys/values use {e} --config {c} registry-delete --view <32|64> [--value-name <literal-name> | --value-name=] [--recursive] -- <registry-key-path>. File and folder deletions have no Prunlet operation record. Normally restore recycled items using Windows Recycle Bin; a file or folder Windows reports as too large may instead be permanently deleted. Dry-run cannot predict the final disposition. Keep registry operationId and use registry-restore <operationId>. On hosts supporting exec_command sandbox permissions, request sandbox_permissions=\"require_escalated\" from the first real file deletion because Recycle Bin access may be restricted. This is a formal host permission request, not Windows UAC or administrator elevation. A dry-run does not prove real-operation permissions. Existing host approvals and policies still apply. Do not retry a policy-rejected target through another route or automatically resend a failed deletion; check uncertain file results using the source and Windows Recycle Bin; reconcile registry results using registry-reconcile <operationId> before deciding next steps."
+        )
+    } else if cfg!(target_os = "linux") {
+        format!(
+            " The hook did not execute the command. For explicitly authorized local Linux targets use the installed Prunlet CLI: {e} --config {c} delete --paths-file <absolute-json-file>. Items move to the freedesktop home Trash on the same mount. Existing host approvals and policies still apply. Do not resend ambiguous deletion; inspect the source and Trash."
+        )
+    } else {
+        format!(
+            " The hook did not execute the command. For explicitly authorized local macOS targets use the installed native Prunlet CLI: {e} --config {c} delete --paths-file <absolute-json-file>. Files normally go to macOS Trash without Prunlet operation records. Registry operations are Windows-only and are unsupported on macOS. SSH names and remote script text do not bypass inspection. Existing host approvals and policies still apply. Do not resend failed or ambiguous deletion; inspect the source and Trash."
+        )
+    }
+}
+
 /// 案内したCLIが実在しないWindowsの導入（Setup版を更新中・アンインストール後など）にだけ、再実行の案内を足す。
 /// CLIが存在する通常の導入では空で、従来の拒否理由を1バイトも変えない。
 fn setup_hint(cli: &Path) -> &'static str {
@@ -134,6 +436,7 @@ fn setup_hint(cli: &Path) -> &'static str {
         ""
     }
 }
+
 /// 拒否理由へ添えるCLIパスの引用規則。各OSの完全な案内と同じ規則にそろえる。
 /// Windowsは空白を含むときだけ二重引用し、他OSは常にPOSIXの単一引用にする。
 fn cli_quote(s: &str) -> String {
@@ -145,18 +448,11 @@ fn cli_quote(s: &str) -> String {
         s.into()
     }
 }
+
 pub(crate) fn deny(reason: &str) -> Value {
     json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
 }
-/// 検査段階（コマンドの構文を静的に分類できない場合）のエラー。書き直しの案内を付ける対象を区別する印。
-#[derive(Debug)]
-struct CommandSyntax(String);
-impl std::fmt::Display for CommandSyntax {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for CommandSyntax {}
+
 /// 句点で終わっていなければ`.`を補う。
 fn sentence(text: &str) -> String {
     let text = text.trim_end();
@@ -166,21 +462,16 @@ fn sentence(text: &str) -> String {
         format!("{text}.")
     }
 }
-/// 検査できない入力の拒否理由。コマンドの構文が原因のときだけ、同じコマンドの再送や手探りの書き直しを
-/// 繰り返さないよう直し方を添える。stdinの読み取り・JSON・入力の型の誤りには案内を付けない。
+
+/// 検査できない入力（stdin の読み取り・JSON・入力の型の誤り）の拒否理由
 pub(crate) fn uninspectable_reason(error: &anyhow::Error) -> String {
-    let base = format!(
+    format!(
         "Prunlet could not inspect the hook input: {}",
         sentence(&error.to_string())
-    );
-    if error.downcast_ref::<CommandSyntax>().is_some() {
-        format!(
-            "{base} Rewrite the command without that construct instead of resending it; for multi-step logic, write a script file and run it by its path, keeping file, folder and registry deletion on the Prunlet CLI."
-        )
-    } else {
-        base
-    }
+    )
 }
+
+/// 標準入力のフック入力を判定し、JSON を1行だけ出力する。どんな失敗でも終了コードは0（拒否の JSON を出す）
 pub fn run(config_path: &Path, cli_path: &Path) -> i32 {
     let result = (|| -> Result<Value> {
         let text = read_to_end(io::stdin().lock())?;
@@ -196,4 +487,136 @@ pub fn run(config_path: &Path, cli_path: &Path) -> i32 {
     };
     println!("{output}");
     0
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn pick(shell: &str, windows: bool, found: bool) -> Mode {
+        mode_with("exec_command", Some(shell), windows, &|_| found)
+    }
+
+    /// 見つかるなら POSIX、見つからなければ CMD（Windows）。パス付き・拡張子付きの名前も同じ
+    #[test]
+    fn windows_posix_shell_needs_an_executable() {
+        for shell in [
+            "bash",
+            "sh",
+            "zsh",
+            "/bin/zsh",
+            r"C:\Program Files\Git\bin\bash.exe",
+        ] {
+            assert_eq!(pick(shell, true, true), Mode::Posix, "{shell}");
+            assert_eq!(pick(shell, true, false), Mode::Cmd, "{shell}");
+        }
+    }
+
+    /// Windows 以外は従来どおり（探索の結果にかかわらず POSIX）。PowerShell・CMD・未知の名前も探索に依存しない
+    #[test]
+    fn non_windows_and_other_shells_ignore_the_search() {
+        for found in [true, false] {
+            assert_eq!(pick("zsh", false, found), Mode::Posix);
+            assert_eq!(pick("unknown-shell", false, found), Mode::Posix);
+            assert_eq!(pick("pwsh", true, found), Mode::PowerShell);
+            assert_eq!(pick("cmd", true, found), Mode::Cmd);
+            assert_eq!(pick("unknown-shell", true, found), Mode::Cmd);
+        }
+        assert_eq!(
+            mode_with("exec_command", None, true, &|_| false),
+            Mode::PowerShell
+        );
+        assert_eq!(
+            mode_with("Bash", Some("cmd"), true, &|_| false),
+            Mode::Posix
+        );
+    }
+
+    /// 探索する名前は、パス・拡張子を外した正規の名前（`C:\x\bash.exe` なら `bash`）
+    #[test]
+    fn search_uses_the_canonical_name() {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = |name: &str| {
+            seen.borrow_mut().push(name.to_string());
+            true
+        };
+        mode_with("exec_command", Some(r"C:\x\bash.exe"), true, &record);
+        assert_eq!(*seen.borrow(), ["bash"]);
+    }
+
+    #[test]
+    fn find_shell_checks_path_pathext_and_fallbacks() {
+        let path = std::env::join_paths(["dir-a", "", "dir-b"]).expect("PATH を組み立てる");
+        let only = |want: &'static str| move |p: &Path| p == Path::new(want);
+        let yes = |_: &Path| true;
+        let ext = Some(".COM;.EXE");
+        assert!(find_shell(
+            "bash",
+            &path,
+            ext,
+            &|p| p == Path::new("dir-b").join("bash.EXE"),
+            &yes
+        ));
+        assert!(!find_shell(
+            "bash",
+            &path,
+            ext,
+            &|p| p == Path::new("dir-b").join("bash.CMD"),
+            &yes
+        ));
+        assert!(!find_shell("bash", &path, ext, &|_| false, &yes));
+        assert!(find_shell(
+            "bash",
+            &OsString::new(),
+            ext,
+            &only("/usr/bin/bash"),
+            &yes
+        ));
+        assert!(find_shell(
+            "sh",
+            &OsString::new(),
+            ext,
+            &only("/bin/sh"),
+            &yes
+        ));
+        assert!(!find_shell(
+            "zsh",
+            &OsString::new(),
+            ext,
+            &only("/usr/bin/zsh"),
+            &yes
+        ));
+    }
+
+    /// PATHEXT が未設定なら補わない（`which` と同じ）。bash.exe だけがある環境は見つからず、Codex と同じく CMD になる
+    #[test]
+    fn find_shell_does_not_default_pathext() {
+        let path = std::env::join_paths(["dir"]).expect("PATH を組み立てる");
+        let only_exe = |p: &Path| p == Path::new("dir").join("bash.exe");
+        assert!(!find_shell("bash", &path, None, &only_exe, &|_| true));
+        assert!(find_shell("bash", &path, Some(".exe"), &only_exe, &|_| {
+            true
+        }));
+        // `.` で始まらない項目は使わない
+        assert!(!find_shell(
+            "bash",
+            &path,
+            Some("EXE;;COM"),
+            &only_exe,
+            &|_| true
+        ));
+    }
+
+    /// 拡張子のない `bash` は、実行可能の判定（`GetBinaryTypeW` の注入）に通れば見つかり、通らなければ見つからない
+    #[test]
+    fn find_shell_accepts_extensionless_binary() {
+        let path = std::env::join_paths(["dir"]).expect("PATH を組み立てる");
+        let bare = |p: &Path| p == Path::new("dir").join("bash");
+        assert!(find_shell("bash", &path, None, &bare, &|_| true));
+        assert!(!find_shell("bash", &path, None, &bare, &|_| false));
+        // 拡張子のある候補は存在だけで通る
+        let exe = |p: &Path| p == Path::new("dir").join("bash.exe");
+        assert!(find_shell("bash", &path, Some(".exe"), &exe, &|_| false));
+    }
 }

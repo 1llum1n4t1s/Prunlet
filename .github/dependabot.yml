@@ -20,9 +20,10 @@ updates:
     prefix: deps
 - package-ecosystem: cargo
   directory: /
-  # velopackは版を固定している（Cargo.tomlの=1.2.161）。更新は本人が判断して手で行う。
+  # velopack（=1.2.161）とbrush-parser（=0.5.0。フックの構文判定が依存する）は版を固定している。更新は本人が判断して手で行う。
   ignore:
   - dependency-name: velopack
+  - dependency-name: brush-parser
   schedule:
     interval: weekly
     day: monday

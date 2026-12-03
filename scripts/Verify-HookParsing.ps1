@@ -102,6 +102,18 @@ foreach ($operator in @('EQU', 'NEQ', 'LSS', 'LEQ', 'GTR', 'GEQ')) {
     $cases += @{ name="cmd-if-$operator"; command="if 1 $operator 1 del <FILE>"; shell='cmd.exe'; pass=$false }
 }
 
+# Windows の bash・sh・zsh 指定は、フックのプロセスの PATH（PATHEXT つき）に実行ファイルがあるときだけ POSIX で読み、無ければ CMD で読む（Codex と同じ）。
+# 実行環境の bash の有無で結果が変わらないよう、フックの実プロセスの PATH の先頭へ、出力先の下に作る空のダミー（bash.exe・sh.exe・zsh.exe）のフォルダーを足す。
+# 空のダミーは存在の確認にだけ使われ、実行しない。GitHub の windows ランナーのように本物の bash が PATH にある環境でも、同じ結果になる。
+$shellStubDir = Join-Path $OutputDirectory 'shell-stubs'
+[IO.Directory]::CreateDirectory($shellStubDir) | Out-Null
+foreach ($stub in @('bash.exe', 'sh.exe', 'zsh.exe')) { [IO.File]::WriteAllBytes((Join-Path $shellStubDir $stub), [byte[]]@()) }
+# `del/q` は CMD では削除、POSIX では未知のコマンド名（スペースを空けた `del /q` は POSIX の表も削除語として拒否する）。見つかれば POSIX（許可）、PATH を空にして見つからなければ CMD（拒否）になる。
+foreach ($shellName in @('zsh', 'bash')) {
+    $cases += @{ name="shell-$shellName-found-posix"; command='del/q <FILE>'; shell=$shellName; tools=@('exec_command'); pass=$true }
+    $cases += @{ name="shell-$shellName-not-found-cmd"; command='del/q <FILE>'; shell=$shellName; tools=@('exec_command'); emptyPath=$true; pass=$false; reason='interpretation=CMD' }
+}
+
 # cmd.exe wrapperのswitch形。MSYSの二重スラッシュ・/R・連結・直結本文を本文として検査する。
 # 未知switchと5段以上の入れ子はfail-closed。正規のPrunlet CLI呼出しは/d /cと//d //cの両形で通過する。
 $pathsJson = Join-Path $OutputDirectory 'hook-paths.json'
@@ -406,6 +418,7 @@ $encodedCases += @(
     @{ name='outer-time-echo-backtick-expansion'; command=('time echo `pwsh -NoProfile -EncodedCommand ' + $encodedDelete + '`'); pass=$false },
     @{ name='outer-nice-echo-backtick-expansion'; command=('nice echo `pwsh -NoProfile -EncodedCommand ' + $encodedDelete + '`'); pass=$false },
     @{ name='outer-escaped-backtick-before-expansion'; command=('time echo \`literal `pwsh -NoProfile -EncodedCommand ' + $encodedDelete + '`'); pass=$false },
+    # time の後ろは echo で、エスケープしたバッククォート以降は echo の引数になり実行されない（規則表 r3fix_allow_echo_pwsh と同じ判断）
     @{ name='outer-escaped-backtick-literal'; command=('time echo \`literal pwsh -EncodedCommand ' + $encodedDelete); pass=$true },
     @{ name='outer-mixed-quotes-subexpression'; command=('time echo ''prefix''"$( "pwsh" -En''coded''Command ' + $encodedDelete + ' )"'); pass=$false },
     @{ name='outer-mixed-quotes-literal'; command='time echo ''prefix''"literal"'; pass=$true },
@@ -414,7 +427,7 @@ $encodedCases += @(
     @{ name='outer-double-quoted-date-subexpression'; command='time echo "$(Get-Date)"'; pass=$true },
     @{ name='outer-subexpression-backslash-flag'; command=('time echo "$( pwsh -En\codedCommand ' + $encodedDelete + ' )"'); pass=$false },
     @{ name='outer-backtick-backslash-flag'; command=('time echo "`pwsh -En\codedCommand ' + $encodedDelete + '`"'); pass=$false },
-    @{ name='outer-join-path-quoted-data'; command='Join-Path ''pwsh'' ''-EncodedCommand'''; pass=$true },
+    @{ name='outer-join-path-quoted-data'; command='Join-Path ''pwsh'' ''-EncodedCommand'''; pass=$true; bashPass=$false },
     @{ name='outer-rg-powershell-patterns'; command='rg -e pwsh -e powershell .'; pass=$true },
     @{ name='outer-rg-powershell-patterns-cmd'; command='rg -e pwsh -e powershell .'; shell='cmd.exe'; pass=$true },
     @{ name='outer-rg-powershell-patterns-pwsh'; command='rg -e pwsh -e powershell .'; shell='pwsh'; pass=$true },
@@ -432,7 +445,7 @@ $encodedCases += @(
     @{ name='outer-env-unset-rg-patterns'; command='env -u UNUSED rg -e pwsh -e powershell .'; pass=$true },
     @{ name='outer-nice-adjustment-pwsh-encoded'; command=('nice -n 5 pwsh -NoProfile -EncodedCommand ' + $encodedDelete); pass=$false },
     @{ name='outer-nice-adjustment-rg-patterns'; command='nice -n 5 rg -e pwsh -e powershell .'; pass=$true },
-    @{ name='encoded-join-path-quoted-data'; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand 'Join-Path ''pwsh'' ''-EncodedCommand''')); pass=$true },
+    @{ name='encoded-join-path-quoted-data'; command=('pwsh -NoProfile -EncodedCommand ' + (ConvertTo-EncodedHookCommand 'Join-Path ''pwsh'' ''-EncodedCommand''')); pass=$true; bashPass=$false },
     @{ name='outer-quoted-pwsh-information-data'; command='Write-Information "pwsh"'; pass=$true },
     @{ name='outer-quoted-pwsh-call-subexpression'; command=('Write-Output "$( & ''pwsh'' -NoProfile -EncodedCommand ' + $encodedDelete + ' )"'); pass=$false },
     @{ name='outer-env-single-quoted-data'; command='Write-Output env ''pwsh -EncodedCommand example'''; pass=$true },
@@ -883,54 +896,295 @@ $cases += @(
     @{ name='quoted-search-ambiguous-shell'; command="rg -n 'item|rmdir|tail' sample.txt"; pass=$false },
     @{ name='quoted-search-powershell'; command="rg -n 'item|rmdir|tail' sample.txt"; shell='pwsh'; pass=$true; bashPass=$false }
 )
-# POSIX hookケース集（このスクリプトだけが読む）。期待値は`windowsPass ?? pass`で、Windowsでも`pass`を使う
-# （`windowsPass`を持つケースは現在1件だけで、残りは`pass`がそのままWindowsの期待値になる）。非Windowsの`pass`は`src/rust/protocol/hook/tests/posix_json.rs`の単体テスト
-# （`hook_posix_json_cases_hold_under_the_posix_rules_alone`）と`Verify-LinuxFiles.ts`がこのJSONを読んで検証し、このスクリプトはWindows上の実プロセスだけを担う。
-# 拒否期待のケースはJSONの`reason`（POSIX規則が出す検知理由と検知token）を拒否理由に含むことまで確認する。Windowsのhookは`shell`名`sh`を不明扱いにして
-# 候補解釈（CMD→PowerShell→POSIX）で検査するため、先頭規則が先に拒否するケースは`windowsOtherRule`で、`reason`の照合を省き（POSIX規則単独の確認は単体テストが担う）、
-# 汎用の拒否理由だけを検査する。
-# 以前は専用の弱い実行器だけが読んでいたため、ここで同じ実プロセスhookへ全件流す。shellは/bin/shを明示し、期待値はwindowsPassがあればそれを優先する
-# （Windows上のhookはshell不明時の解釈差でこの一部だけ結果が変わる）。Bashツールも同じ期待値で検査する。
-$posixCasesPath = Join-Path $repo 'src\rust\protocol\tests\hook-posix.json'
-if (![IO.File]::Exists($posixCasesPath)) { throw "POSIX hook cases not found: $posixCasesPath" }
+# 期待値の正本はフックの規則表（src/rust/protocol/hook/rules.json）と実装。この手書きケースは、実プロセスの入口の契約（JSON1行・終了0・期限・信頼する実exe・EncodedCommandの形・
+# 副作用が無いこと）の確認に絞る。旧版の期待値と新設計の食い違いで失敗した手書きケースは、入力と期待を規則表の行（id が mv_ で始まる）へ移し、ここからは外した（期待の出どころを規則表の1つにする）。
+$movedToRules = @(
+    'double-here-literal',
+    'single-here-start-space',
+    'pwsh-wrapper-here',
+    'ssh-quoted-text',
+    'ssh-quoted-path-unknown-shell',
+    'file-remove-item',
+    'cmd-escape',
+    'cmd-hash-before-delete',
+    'powershell-hash-comment',
+    'cmd-if-wrapper-quoted-data',
+    'cmd-if-wrapper-pwsh-data',
+    'cmd-if-quoted-data',
+    'cmd-wrapper-unknown-switch',
+    'cmd-wrapper-stray-argument',
+    'cmd-wrapper-mid-word-switch',
+    'cmd-wrapper-mid-word-after-known-switch',
+    'cmd-wrapper-semicolon-switch',
+    'cmd-wrapper-space-semicolon-switch',
+    'cmd-wrapper-known-switch-semicolon',
+    'cmd-wrapper-tab-semicolon-switch',
+    'cmd-wrapper-nested-semicolon-switch',
+    'cmd-leading-comma-delete',
+    'cmd-leading-equals-delete',
+    'cmd-wrapper-space-equals-switch',
+    'cmd-wrapper-known-switch-equals-switch',
+    'cmd-wrapper-extension-switch-comma',
+    'cmd-wrapper-switch-semicolon-body',
+    'cmd-delete-glued-rd-switches',
+    'cmd-delete-glued-rd-upper',
+    'cmd-delete-glued-del-switch',
+    'cmd-delete-glued-del-comma',
+    'cmd-delete-glued-rd-equals',
+    'cmd-delete-glued-erase-switch',
+    'cmd-delete-glued-rmdir-switch',
+    'cmd-delete-glued-call',
+    'cmd-delete-glued-if',
+    'cmd-registry-glued-delete',
+    'cmd-path-executable-with-del-directory',
+    'cmd-relative-path-with-del-directory',
+    'cmd-echo-glued-delete-data',
+    'cmd-reg-glued-help',
+    'cmd-wrapper-pwsh-quoted-semicolon-switch',
+    'cmd-wrapper-body-semicolon-data',
+    'cmd-if-equal-echo',
+    'cmd-echo-comma-data',
+    'cmd-wrapper-double-slash-echo',
+    'cmd-wrapper-depth-limit',
+    'cmd-for-do-delete',
+    'cmd-else-delete',
+    'cmd-for-do-data',
+    'cmd-else-data',
+    'cmd-call-comma-delete',
+    'cmd-call-comma-quoted-delete',
+    'cmd-if-exist-comma-delete',
+    'cmd-if-exist-single-word-delete',
+    'cmd-for-do-comma-delete',
+    'cmd-else-comma-delete',
+    'cmd-else-equals-delete',
+    'cmd-delete-glued-rd-equals-bash',
+    'cmd-if-exist-quoted-comma-data',
+    'cmd-if-exist-comma-echo',
+    'cmd-for-semicolon-list',
+    'cmd-set-path-semicolon',
+    'cmd-for-do-redirect-delete',
+    'cmd-else-redirect-delete',
+    'cmd-for-f-command-set-delete',
+    'cmd-for-f-command-set-data',
+    'pwsh-assignment-delete',
+    'pwsh-dot-call-delete',
+    'pwsh-assignment-quoted-data',
+    'pwsh-assignment-search-data',
+    'encoded-odd-byte-count',
+    'encoded-unpaired-surrogate',
+    'encoded-cmd-wrapper-safe',
+    'encoded-pwsh-wrapper-safe',
+    'encoded-static-ssh-path',
+    'encoded-static-ssh-escaped-target',
+    'encoded-static-call-registry-query',
+    'encoded-call-concatenation',
+    'encoded-multiple-arguments',
+    'encoded-quoted-value',
+    'encoded-command-before',
+    'encoded-command-after',
+    'encoded-leading-slash',
+    'outer-rg-powershell-patterns-cmd',
+    'encoded-write-output-equals-argument',
+    'encoded-flag-safe--e',
+    'encoded-flag-delete--e',
+    'encoded-flag-safe--ec',
+    'encoded-flag-safe--en',
+    'encoded-flag-safe--enc',
+    'encoded-flag-safe---EncodedCommand',
+    'encoded-flag-safe-/EncodedCommand',
+    'encoded-flag-safe-–EncodedCommand',
+    'encoded-flag-safe-—EncodedCommand',
+    'encoded-flag-safe-―EncodedCommand',
+    'encoded-pwsh-stdin-file',
+    'encoded-pwsh-dynamic-file',
+    'posix-heredoc-tee-no-redirect-body',
+    'posix-heredoc-variable-target-body',
+    'posix-heredoc-variable-target-del-body',
+    'posix-heredoc-tee-variable-target-body',
+    'posix-heredoc-python-percent-powershell-body',
+    'posix-heredoc-powershell-quote-mismatch-body',
+    'posix-heredoc-smart-quote-body',
+    'posix-heredoc-command-substitution-target',
+    'posix-heredoc-unquoted-delimiter-body',
+    'posix-heredoc-extra-fd-tee',
+    'cmd-redirect-amp-name-del',
+    'cmd-redirect-amp-quoted-del',
+    'cmd-stderr-redirect-amp-name-del',
+    'posix-heredoc-double-slash-dev-stdout',
+    'pwsh-smart-quote-legacy-reading',
+    'pwsh-here-string-after-comma-harmless',
+    'cmdrule-deny-11',
+    'cmdrule-deny-12',
+    'cmdrule-deny-17',
+    'cmdrule-deny-19',
+    'cmdrule-deny-22',
+    'cmdrule-deny-23',
+    'cmdrule-deny-24',
+    'cmdrule-deny-25',
+    'cmdrule-deny-27',
+    'cmdrule-deny-28',
+    'cmdrule-allow-pwsh-switch-regex',
+    'cmdrule-allow-pwsh-cmd-quoted-argument',
+    'cmdrule-allow-cmd-for-f',
+    'cmdrule-allow-cmd-for-in',
+    'allowlist-nested-paren-body',
+    'allowlist-nested-switch-semicolon-body',
+    'allowlist-nested-start-in-paren',
+    'allowlist-for-f-semicolon-set',
+    'allowlist-for-f-quoted-set',
+    'allowlist-for-f-quoted-start-set',
+    'allowlist-for-semicolon-switch',
+    'allowlist-for-comma-switch',
+    'allowlist-dynamic-name-replace',
+    'allowlist-dynamic-name-caret-call',
+    'allowlist-quote-replace',
+    'allowlist-cmdcmdline-slice',
+    'allowlist-msys-path-switch',
+    'allowlist-vowel-separator',
+    'allowlist-vowel-separator-nested',
+    'allowlist-prompt-caret-expansion',
+    'allowlist-set-quoted-caret-expansion',
+    'allowlist-if-semicolon-delete',
+    'allowlist-pipe-to-cmd-switch',
+    'allowlist-cmd-stdin-redirect',
+    'allowlist-start-cmd',
+    'allowlist-forfiles-command',
+    'allowlist-bat-quoted-ampersand',
+    'allowlist-pipe-printf-to-cmd',
+    'allowlist-start-process-cmd',
+    'allowlist-false-reject-and-chain',
+    'allowlist-false-reject-pipe',
+    'allowlist-false-reject-percent',
+    'allowlist-false-reject-posix-dollar',
+    'allowlist-false-reject-start-url',
+    'allowlist-false-reject-for-f-git',
+    'allowlist-false-reject-cmd-stdin',
+    'allowlist-false-reject-bat-percent',
+    'allowlist-false-reject-forfiles',
+    'allowlist-pass-set-then-delayed',
+    'allowlist-pass-set-then-percent',
+    'allowlist-pass-set-path-append',
+    'allowlist-pass-for-f-file',
+    'allowlist-pass-percent-slice',
+    'allowlist-pass-percent-replace',
+    'allowlist-for-f-caret-set',
+    'allowlist-for-f-caret-comma-switch',
+    'allowlist-for-f-caret-after-if',
+    'allowlist-for-f-caret-usebackq',
+    'allowlist-for-f-caret-semicolon-set',
+    'allowlist-for-f-separator-set',
+    'allowlist-start-process-path-colon',
+    'allowlist-start-process-pspath',
+    'allowlist-start-process-filepath-colon',
+    'allowlist-start-process-abbreviation',
+    'allowlist-coarse-quoted-ampersand',
+    'allowlist-coarse-odd-quotes',
+    'allowlist-if-spaced-equals-del',
+    'allowlist-if-equ-equals-del',
+    'allowlist-if-exist-equals-del',
+    'allowlist-if-defined-equals-del',
+    'allowlist-if-errorlevel-equals-del',
+    'allowlist-start-process-bat-dot',
+    'allowlist-start-process-cmd-exe-backslash',
+    'allowlist-start-process-cmd-exe-slash-dot',
+    'allowlist-coarse-for-split-statements',
+    'allowlist-coarse-for-caret-spelling',
+    'allowlist-coarse-for-semicolon-pair',
+    'allowlist-unspecified-call-assignment',
+    'allowlist-unspecified-if-assignment',
+    'allowlist-if-quoted-equals-deny',
+    'allowlist-call-semicolon-caret',
+    'allowlist-if-equals-rhs-del',
+    'allowlist-if-equals-rhs-caret-del',
+    'allowlist-start-process-ea-cmd',
+    'allowlist-start-process-ov-cmd',
+    'allowlist-saps-wa-cmd-exe',
+    'allowlist-start-process-runas-x',
+    'allowlist-start-process-paren-colon',
+    'allowlist-start-process-paren-positional',
+    'allowlist-start-process-empty-colon',
+    'allowlist-call-caret-name',
+    'allowlist-call-comma-caret',
+    'allowlist-start-process-no-target',
+    'quoted-search-ambiguous-shell',
+    'quoted-search-powershell'
+)
+$cases = @($cases | Where-Object { $_.name -cnotin $movedToRules })
+# 規則表の全行（tool・shell・入力・期待）を、行どおりに実プロセスのhookへ1回ずつ流す。表の全行の単体テストは`cargo test --lib protocol::hook`（build.rsが行ごとの#[test]を生成）が担い、
+# 非Windowsの実プロセスは`Verify-LinuxFiles.ts`が同じ行を読んで検証する。拒否期待の行は、拒否文の区分（規則IDの括弧の前まで）と、行が固定している検知した語を含むことまで確認する。
+$posixCasesPath = Join-Path $repo 'src\rust\protocol\hook\rules.json'
+if (![IO.File]::Exists($posixCasesPath)) { throw "Hook rules table not found: $posixCasesPath" }
 $posixCasesSha256 = (Get-FileHash -LiteralPath $posixCasesPath -Algorithm SHA256).Hash
 $posixCases = @([IO.File]::ReadAllText($posixCasesPath, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json)
-if ($posixCases.Count -eq 0) { throw 'POSIX hook cases are empty.' }
+if ($posixCases.Count -eq 0) { throw 'Hook rule cases are empty.' }
+# 単体テスト用の固定CLIパス・設定パス（C:\fixture\prunlet.exe・C:\fixture\config.json）を、検証対象のexeと設定のパスへ置き換える。実プロセスは検証対象のexeしか信頼しない。
+# 平文の入力に加えて、EncodedCommandの中身（UTF-16LEのBase64）も復号して置き換え、同じ形のまま再符号化する（skipせず、同じ形で実プロセスに通す）。
+function Update-FixturePathText([string]$s) {
+    $s.Replace('C:\fixture\prunlet.exe', $ExecutablePath, [StringComparison]::OrdinalIgnoreCase).Replace('C:\fixture\config.json', $ConfigPath, [StringComparison]::OrdinalIgnoreCase)
+}
+function Convert-FixturePaths([string]$text) {
+    $encoded = [regex]::Replace($text, '[A-Za-z0-9+/]{16,}={0,2}', {
+        param($m)
+        try { $decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Value)) } catch { return $m.Value }
+        if ($decoded -notmatch '(?i)C:\\fixture\\(prunlet\.exe|config\.json)') { return $m.Value }
+        [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Update-FixturePathText $decoded)))
+    })
+    Update-FixturePathText $encoded
+}
 $existingNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($case in $cases) { [void]$existingNames.Add([string]$case.name) }
 $posixNames = [Collections.Generic.List[string]]::new()
 foreach ($item in $posixCases) {
-    if ([string]::IsNullOrEmpty($item.name) -or $null -eq $item.command -or $null -eq $item.pass) { throw "Invalid POSIX hook case: $($item | ConvertTo-Json -Compress)" }
-    $caseName = 'hook-posix/' + $item.name
+    if ([string]::IsNullOrEmpty($item.id) -or $null -eq $item.input -or $item.tool -cnotin @('Bash', 'PowerShell', 'exec_command', 'functions.exec_command') -or $item.expect -cnotin @('allow', 'deny')) { throw "Invalid hook rule case: $($item | ConvertTo-Json -Compress)" }
+    $caseName = 'hook-rules/' + $item.id
     if (!$existingNames.Add($caseName)) { throw "Duplicate hook case name: $caseName" }
-    $expectedPosix = [bool]$item.pass
-    if ($null -ne $item.windowsPass) { $expectedPosix = [bool]$item.windowsPass }
-    $posixCase = @{ name=$caseName; command=[string]$item.command; shell='/bin/sh'; pass=$expectedPosix; bashPass=$expectedPosix }
-    # `windowsPass`だけで拒否になるケース（POSIXでは通過）は、POSIX規則の拒否理由を持たない。
-    if (!$expectedPosix -and !$item.pass) {
-        # 拒否期待は`reason`を必須にする（検知理由を問わず合格になる状態を許さない）。
-        if (!$item.windowsOtherRule) {
-            if ([string]::IsNullOrEmpty($item.reason)) { throw "Denied POSIX hook case needs a reason: $($item.name)" }
-            $posixCase.reason = [string]$item.reason
-        }
+    $expectedPosix = $item.expect -ceq 'allow'
+    $posixCase = @{ name=$caseName; command=(Convert-FixturePaths ([string]$item.input)); tools=@([string]$item.tool); pass=$expectedPosix }
+    if ($null -ne $item.shell) { $posixCase.shell = [string]$item.shell }
+    if (!$expectedPosix) {
+        # 拒否期待は区分を必須にする（検知理由を問わず合格になる状態を許さない）。検知した語は、規則表が固定している行だけ照合する。
+        if ([string]::IsNullOrEmpty($item.category)) { throw "Denied hook rule case needs a category: $($item.id)" }
+        $posixCase.category = [string]$item.category
+        if (![string]::IsNullOrEmpty($item.token)) { $posixCase.token = Convert-FixturePaths ([string]$item.token) }
     }
     $cases += $posixCase
     $posixNames.Add($caseName)
 }
 
+# shell 未指定の exec_command は、Windows では PowerShell の1系統だけで読む（副の解釈と Waiver は廃止）。Bash の経路（POSIX）と shell 指定の経路は、各ケースの pass・bashPass のまま。
+# 次のケースは、POSIX の書き方を PowerShell として読むため、Bash の期待（pass）と食い違う。値は shell 未指定の exec_command の期待。
+$unspecifiedShellExpect = @{}
+# 許可になる形: PowerShell では削除が実行されない（`rm=1` などは未知の語、`>`・`-rm` は別の語、`#` 以降はコメント、バッククォートはエスケープ、here-string の中は文字列）。
+# `rm>/dev/null`・`del>nul`・`unlink>/dev/null` は PowerShell では一続きの語（コマンド名）になり、rm・del の別名としては実行されない（AST で確認済み）。
+foreach ($n in @(
+    'single-here-no-hint', 'posix-assignment-rm-name', 'posix-assignment-ri-name', 'posix-assignment-rd-name', 'posix-assignment-rp-substitution',
+    'outer-time-echo-backtick-expansion', 'outer-nice-echo-backtick-expansion', 'outer-escaped-backtick-before-expansion', 'outer-escaped-backtick-literal', 'outer-subexpression-backslash-flag',
+    'leading-redirect-close-attached-rm', 'leading-redirect-close-stdin-attached-unlink', 'redirect-glued-rm', 'redirect-glued-unlink', 'redirect-glued-cmd-del',
+    'posix-empty-quote-hash-not-comment', 'posix-backtick-comment')) { $unspecifiedShellExpect[$n] = 'pass' }
+# 拒否になる形: POSIX の構文（here-document・`>|`・`>&`・`${#arr[@]}`・`for ...; do` など）は PowerShell の構文エラーで、S1 で拒否する。引用された起動語は P4 で拒否する。
+foreach ($n in @(
+    'outer-join-path-quoted-data', 'encoded-join-path-quoted-data', 'outer-rg-printf-e-backtick', 'posix-heredoc-file-sink-body', 'posix-loop-assignment-and-test', 'posix-heredoc-tee-null-body',
+    'leading-redirect-harmless', 'redirect-dup-stderr-echo', 'redirect-clobber-harmless', 'redirect-amp-target-harmless', 'posix-parameter-array-length',
+    'posix-quoted-substitution-heredoc', 'posix-heredoc-body-json-line', 'posix-unquoted-heredoc-body-json-line', 'cmdrule-allow-14')) { $unspecifiedShellExpect[$n] = 'deny' }
+# 名前の取り違えで期待が黙って無効にならないよう、すべてのケース名が存在することを確かめる。
+foreach ($n in $unspecifiedShellExpect.Keys) {
+    if (!@($cases | Where-Object { $_.name -ceq $n }).Count) { throw "Unspecified-shell expectation refers to an unknown case: $n" }
+}
+
 foreach ($case in $cases) {
-    foreach ($tool in @('Bash', 'exec_command', 'functions.exec_command')) {
+    foreach ($tool in $(if ($case.ContainsKey('tools')) { $case.tools } else { @('Bash', 'exec_command', 'functions.exec_command') })) {
         $inputObject = @{ cwd = $OutputDirectory }
-        $inputObject[$(if ($tool -eq 'Bash') { 'command' } else { 'cmd' })] = $case.command.Replace('<FILE>', $fixture)
+        $inputObject[$(if ($tool -in @('Bash', 'PowerShell')) { 'command' } else { 'cmd' })] = $case.command.Replace('<FILE>', $fixture)
         if ($case.ContainsKey('shell')) { $inputObject.shell = $case.shell }
-        $event = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $inputObject }
-        $json = $event | ConvertTo-Json -Depth 8 -Compress
+        $hookEvent = @{ hook_event_name = 'PreToolUse'; tool_name = $tool; tool_input = $inputObject }
+        $json = $hookEvent | ConvertTo-Json -Depth 8 -Compress
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = $ExecutablePath
         $start.ArgumentList.Add('--config')
         $start.ArgumentList.Add($ConfigPath)
         $start.ArgumentList.Add('hook')
         $start.UseShellExecute = $false
+        $start.Environment['PATH'] = if ($case.ContainsKey('emptyPath')) { '' } else { $shellStubDir + [IO.Path]::PathSeparator + $start.Environment['PATH'] }
         $start.RedirectStandardInput = $true
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
@@ -955,22 +1209,24 @@ foreach ($case in $cases) {
         } catch { } }
         $fixtureUnchanged = [IO.File]::Exists($fixture) -and (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ceq $fixtureHash
         $expectedPass = if ($tool -eq 'Bash' -and $case.ContainsKey('bashPass')) { $case.bashPass } else { $case.pass }
+        $unspecifiedOverride = if ($tool -in @('exec_command', 'functions.exec_command') -and !$case.ContainsKey('shell')) { $unspecifiedShellExpect[$case.name] } else { $null }
+        if ($unspecifiedOverride) { $expectedPass = $unspecifiedOverride -ceq 'pass' }
         $expected = if ($expectedPass) { 'pass' } else { 'deny' }
         $reasonValid = $true
         if ($decision -eq 'deny') {
             $reason = $parsed.hookSpecificOutput.permissionDecisionReason
             $reasonValid = $reason -notmatch '^Direct shell deletion is blocked' -and ($reason -match 'detected token .+; interpretation=' -or $reason -match 'could not inspect the hook input: .+')
-            if ($case.name -eq 'file-remove-item') { $reasonValid = $reasonValid -and $reason.Contains('detected token "Remove-Item"') }
             if ($case.name -eq 'registry-delete') { $reasonValid = $reasonValid -and $reason.Contains('registry deletion command') -and $reason.Contains('"reg delete"') }
-            if ($case.name -in @('quoted-search-ambiguous-shell','ssh-quoted-path-unknown-shell')) { $reasonValid = $reasonValid -and $reason.Contains('Shell metadata is missing or unsupported') -and $reason.Contains('interpretation=CMD') }
             # 回帰ケースが期待する拒否理由（検知命令・検査不能の原因）を含むこと。
+            if ($unspecifiedOverride) { $reasonValid = $reasonValid -and $reason.Contains('interpretation=PowerShell') }
             if ($case.ContainsKey('reason')) { $reasonValid = $reasonValid -and $reason.Contains($case.reason) }
+            # 規則表の行は、拒否文の書式（区分と規則ID・検知した語）まで照合する。`Prunlet rejected this command: <区分> (<規則ID>); detected token "<語>"; interpretation=<系統>.`
+            if ($case.ContainsKey('category')) { $reasonValid = $reasonValid -and $reason.StartsWith('Prunlet rejected this command: ' + $case.category) }
+            if ($case.ContainsKey('token')) { $reasonValid = $reasonValid -and $reason.Contains('detected token ' + (ConvertTo-Json -InputObject $case.token -Compress)) }
             # 単独EncodedCommandを復号して確定検出した場合は、候補注記と変換案内を付けない。
             if ($case.name -in @('encoded-delete-before-here','encoded-japanese-delete','encoded-registry-after-here') -and !$case.ContainsKey('shell')) { $reasonValid = $reasonValid -and !$reason.Contains('candidate interpretation') -and $reason.Contains('interpretation=PowerShell') }
-            # 単独形式でない呼出しは、shell不明時に従来どおり候補注記を付ける。
-            if ($case.name -eq 'encoded-flag-delete--e' -and !$case.ContainsKey('shell')) { $reasonValid = $reasonValid -and $reason.Contains('candidate interpretation') }
         }
-        $results.Add([pscustomobject]@{ name=$case.name; tool=$tool; input=$event; inputJson=$json; expected=$expected; decision=$decision; exitCode=$process.ExitCode; timedOut=$timedOut; stdout=$stdout; stderr=$stderr; fixtureUnchanged=$fixtureUnchanged; reasonValid=$reasonValid; passed=(!$timedOut -and $process.ExitCode -eq 0 -and $decision -ceq $expected -and $fixtureUnchanged -and $reasonValid) })
+        $results.Add([pscustomobject]@{ name=$case.name; tool=$tool; input=$hookEvent; inputJson=$json; expected=$expected; decision=$decision; exitCode=$process.ExitCode; timedOut=$timedOut; stdout=$stdout; stderr=$stderr; fixtureUnchanged=$fixtureUnchanged; reasonValid=$reasonValid; passed=(!$timedOut -and $process.ExitCode -eq 0 -and $decision -ceq $expected -and $fixtureUnchanged -and $reasonValid) })
         $process.Dispose()
     }
 }

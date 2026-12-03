@@ -1,5 +1,5 @@
 //! 検証出力先の共通ガード。hookの実プロセス検証は`scripts/Verify-HookParsing.ps1`が
-//! 全ケース（`src/rust/protocol/tests/hook-posix.json`を含む）を担うため、ここには専用の実行器を持たない。
+//! 全ケース（規則表`src/rust/protocol/hook/rules.json`のBash行を含む）を担うため、ここには専用の実行器を持たない。
 use anyhow::{Context, Result, ensure};
 use std::{
     fs,

@@ -1,0 +1,319 @@
+//! 常駐 pwsh（analyzer.ps1）への接続・起動・期限・再試行。要求ごとに接続して1行を送り、1行を受ける。
+//! 常駐が無ければ pwsh を切り離して起動し、パイプが現れるまで再試行する。期限を過ぎたら解析不能（S11）として None を返す。
+use super::peer;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+/// 解析器の本文（パイプ名の hash に入るため、本文を変えると別の常駐になる）
+pub const SCRIPT: &str = include_str!("analyzer.ps1");
+/// 出力の形の規約版（analyzer.ps1 の先頭コメントと揃える）
+const CONVENTION: &str = "v1";
+/// 常駐が最後の要求から自終了するまでの秒数
+const IDLE_SECS: u32 = 600;
+/// 起動後にパイプへ接続できるまでの上限
+const CONNECT: Duration = Duration::from_secs(3);
+/// 接続後に応答を受けるまでの上限
+const REQUEST: Duration = Duration::from_secs(2);
+/// 全体の上限
+const TOTAL: Duration = Duration::from_secs(5);
+/// 未待受・混雑の再試行間隔
+const RETRY: Duration = Duration::from_millis(20);
+
+/// 接続の1回の結果
+enum Attempt {
+    Reply(String),
+    /// パイプがまだ無い（常駐が未起動・起動中）
+    Absent,
+    /// パイプはあるが接続を受けられない（待受の再作成中など）
+    Busy,
+    Failed,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    pipe: String,
+    idle_secs: u32,
+    program: String,
+}
+
+impl Client {
+    /// 既定の常駐。`salt` が違えば別の常駐になる（テストが本物の常駐と混ざらないように使う）
+    pub fn new(salt: &str) -> Client {
+        Client::with_idle(salt, IDLE_SECS)
+    }
+
+    pub fn with_idle(salt: &str, idle_secs: u32) -> Client {
+        let digest = Sha256::digest(format!("{SCRIPT}\n{CONVENTION}\n{salt}"));
+        let hash = hex::encode(digest);
+        Client {
+            pipe: format!("prunlet-psast-{}-{}", account_id(), &hash[..16]),
+            idle_secs,
+            program: "pwsh".into(),
+        }
+    }
+
+    /// 起動する実行ファイルを差し替える（pwsh が無い環境のテスト用）
+    #[cfg(test)]
+    pub fn with_program(mut self, program: &str) -> Client {
+        self.program = program.into();
+        self
+    }
+
+    /// 常駐がパイプで待受中か（接続だけ試し、要求は送らない）
+    #[cfg(test)]
+    pub fn is_listening(&self) -> bool {
+        connect(&self.pipe).is_ok()
+    }
+
+    #[cfg(test)]
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe
+    }
+
+    /// 要求を送って応答の1行を返す。常駐が無ければ起動する。期限内に得られなければ None
+    pub fn request(&self, code: &str, sentinel: bool) -> Option<String> {
+        let line = format!("{}\n", serde_json::json!({"code": code, "sent": sentinel}));
+        let start = Instant::now();
+        let mut spawned_at: Option<Instant> = None;
+        while start.elapsed() < TOTAL {
+            match self.attempt(&line, TOTAL - start.elapsed()) {
+                Attempt::Reply(r) => return Some(r),
+                Attempt::Failed => return None,
+                Attempt::Absent => {
+                    let at = *spawned_at.get_or_insert_with(|| {
+                        self.spawn();
+                        Instant::now()
+                    });
+                    if at.elapsed() > CONNECT {
+                        return None;
+                    }
+                }
+                Attempt::Busy => {}
+            }
+            std::thread::sleep(RETRY);
+        }
+        None
+    }
+
+    /// pwsh を切り離して起動する。標準入出力は null。起動できなくても、接続の期限切れとして扱う
+    fn spawn(&self) {
+        let mut cmd = self.command();
+        detach(&mut cmd);
+        let _guard = StdHandlesPrivate::new();
+        let _ = cmd.spawn();
+    }
+
+    /// 常駐の起動コマンド。作業フォルダーは固定の場所にし、フック起動時の作業フォルダーを常駐が握り続けて削除・改名を妨げないようにする
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-NoLogo",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("PRUNLET_PSAST_PIPE", &self.pipe)
+        .env("PRUNLET_PSAST_IDLE", self.idle_secs.to_string())
+        .current_dir(neutral_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        cmd
+    }
+
+    /// 接続できて、相手が自分と同じアカウントのプロセスのときだけ接続を返す。確認できなければ偽サーバーとして失敗にする
+    fn connect_verified(&self) -> Result<Stream, Attempt> {
+        let stream = connect(&self.pipe)?;
+        if peer::is_account(&stream, &account_id()) {
+            Ok(stream)
+        } else {
+            Err(Attempt::Failed)
+        }
+    }
+
+    /// テスト用: 接続して、相手のアカウントが `expected` かを返す（接続できなければ None）
+    #[cfg(test)]
+    pub fn peer_matches(&self, expected: &str) -> Option<bool> {
+        let start = Instant::now();
+        loop {
+            match connect(&self.pipe) {
+                Ok(s) => return Some(peer::is_account(&s, expected)),
+                Err(Attempt::Busy) if start.elapsed() < CONNECT => std::thread::sleep(RETRY),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn spawn_command(&self) -> Command {
+        self.command()
+    }
+
+    #[cfg(test)]
+    pub fn own_account(&self) -> String {
+        account_id()
+    }
+
+    fn attempt(&self, line: &str, left: Duration) -> Attempt {
+        let stream = match self.connect_verified() {
+            Ok(s) => s,
+            Err(kind) => return kind,
+        };
+        let (tx, rx) = mpsc::channel();
+        let data = line.to_string();
+        // 応答が来ない常駐に塞がれないよう、入出力は別スレッドで行い、期限で見捨てる
+        std::thread::spawn(move || {
+            let _ = tx.send(exchange(stream, &data));
+        });
+        match rx.recv_timeout(REQUEST.min(left)) {
+            Ok(Some(reply)) => Attempt::Reply(reply),
+            _ => Attempt::Failed,
+        }
+    }
+}
+
+fn exchange(mut stream: Stream, data: &str) -> Option<String> {
+    stream.write_all(data.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).ok()?;
+    reply.ends_with('\n').then(|| reply.trim_end().to_string())
+}
+
+/// 常駐の作業フォルダー。Windows はシステムフォルダー、Unix は `/`
+#[cfg(windows)]
+pub fn neutral_dir() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| r"C:\Windows".into());
+    std::path::Path::new(&root).join("System32")
+}
+
+#[cfg(unix)]
+pub fn neutral_dir() -> std::path::PathBuf {
+    "/".into()
+}
+
+#[cfg(windows)]
+type Stream = std::fs::File;
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+
+#[cfg(windows)]
+fn account_id() -> String {
+    crate::platform::windows::security::current_user_sid().unwrap_or_else(|_| "unknown".into())
+}
+
+#[cfg(unix)]
+fn account_id() -> String {
+    // SAFETY: getuid は引数も失敗もない
+    unsafe { libc::getuid() }.to_string()
+}
+
+/// 常駐 pwsh の起動中だけ、このプロセスの標準入出力を子へ継承させない。
+/// Windows の CreateProcess は継承可能なハンドルをすべて子へ渡すため、フックの標準出力のパイプが
+/// 常駐 pwsh に残り、呼び出し側が EOF を待ち続ける（アイドル終了まで最大 600 秒）。
+#[cfg(windows)]
+struct StdHandlesPrivate {
+    saved: Vec<(isize, u32)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+impl StdHandlesPrivate {
+    fn new() -> Self {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: 取得したハンドルを読み書きするだけで、閉じない。無効値は GetHandleInformation が失敗する
+            unsafe {
+                let h = GetStdHandle(id);
+                let mut flags = 0u32;
+                if !h.is_null()
+                    && GetHandleInformation(h, &mut flags) != 0
+                    && flags & HANDLE_FLAG_INHERIT != 0
+                {
+                    SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    saved.push((h as isize, flags));
+                }
+            }
+        }
+        Self { saved, _lock: lock }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdHandlesPrivate {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        for (h, _) in &self.saved {
+            // SAFETY: new で継承可能だったハンドルを元へ戻すだけ
+            unsafe { SetHandleInformation(*h as _, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct StdHandlesPrivate;
+
+#[cfg(not(windows))]
+impl StdHandlesPrivate {
+    fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(windows)]
+fn detach(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // コンソール窓を出さないことだけを指定する（ジョブからの離脱・DETACHED_PROCESS は使わない）
+    cmd.creation_flags(0x0800_0000);
+}
+
+#[cfg(unix)]
+fn detach(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn connect(pipe: &str) -> Result<Stream, Attempt> {
+    const FILE_NOT_FOUND: i32 = 2;
+    const PIPE_BUSY: i32 = 231;
+    const NO_DATA: i32 = 232;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!(r"\\.\pipe\{pipe}"))
+        .map_err(|e| match e.raw_os_error() {
+            Some(FILE_NOT_FOUND) => Attempt::Absent,
+            Some(PIPE_BUSY | NO_DATA) => Attempt::Busy,
+            _ => Attempt::Failed,
+        })
+}
+
+#[cfg(unix)]
+fn connect(pipe: &str) -> Result<Stream, Attempt> {
+    use std::io::ErrorKind;
+    // .NET の名前付きパイプは Unix では一時フォルダーの CoreFxPipe_<名前> のソケットになる
+    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    let path = std::path::Path::new(&dir).join(format!("CoreFxPipe_{pipe}"));
+    Stream::connect(path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => Attempt::Absent,
+        ErrorKind::ConnectionRefused | ErrorKind::WouldBlock => Attempt::Busy,
+        _ => Attempt::Failed,
+    })
+}

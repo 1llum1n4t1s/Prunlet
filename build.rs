@@ -25,7 +25,38 @@ fn watch_git_input(name: &str) {
     }
 }
 
+/// フックの規則表（rules.json）の1行を1つの`#[test]`にして、OUT_DIRへ書き出す。
+/// 行のidは英小文字・数字・`_`で始まりが英字、重複は不可（テスト名になるため）。
+fn generate_hook_rule_tests() {
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let table = manifest.join("src/rust/protocol/hook/rules.json");
+    println!("cargo:rerun-if-changed={}", table.display());
+    let text = fs::read_to_string(&table).expect("Cannot read hook rules.json");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&text).expect("hook rules.json is not a JSON array");
+    let mut seen = std::collections::HashSet::new();
+    let mut code = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = row["id"].as_str().expect("hook rules.json row has no id");
+        let valid = id.starts_with(|c: char| c.is_ascii_lowercase())
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+        assert!(valid, "invalid hook rule id: {id}");
+        assert!(seen.insert(id.to_owned()), "duplicate hook rule id: {id}");
+        code.push_str(&format!(
+            "#[test]\nfn {id}() {{\n    run_row({index});\n}}\n"
+        ));
+    }
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("hook_rules.rs"),
+        code,
+    )
+    .expect("Cannot write hook_rules.rs");
+}
+
 fn main() {
+    generate_hook_rule_tests();
     println!("cargo:rustc-check-cfg=cfg(prunlet_macos_race_tests)");
     println!("cargo:rustc-check-cfg=cfg(prunlet_linux_update_tests)");
     // Windows ZIP の起動時更新を通信なしで検証するテスト用ビルド（update/fixture.rs）。配布ビルドでは指定しない。
