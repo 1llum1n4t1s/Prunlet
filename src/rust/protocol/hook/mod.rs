@@ -20,8 +20,8 @@ use powershell::{Analyzer, Client};
 
 /// 解析用スレッドのスタック量（深い入れ子でも溢れさせない）
 const STACK_BYTES: usize = 64 * 1024 * 1024;
-/// 判定全体の期限。Claude Code のフックの期限（10秒）より前に、拒否で返す
-const DEADLINE: Duration = Duration::from_secs(6);
+/// 判定全体の期限（POSIX・PowerShell 共通の入口の安全網）。PowerShell 解析の `TOTAL`（8秒）より長く、Codex のフックの期限（10秒）より短くし、期限切れは拒否で返す
+const DEADLINE: Duration = Duration::from_secs(9);
 
 /// 本文を読む系統
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

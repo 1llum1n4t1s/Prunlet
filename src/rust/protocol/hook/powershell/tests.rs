@@ -43,9 +43,10 @@ fn missing_pwsh_rejects_only_inputs_that_need_it() {
         .and_then(|v| v.as_str())
         .expect("拒否される");
     assert!(text.contains(cat::PS_UNAVAILABLE), "{text}");
+    // 起動の失敗は CONNECT（10秒）を待たず即座に拒否する。2秒は spawn 失敗と判定の所要時間に十分な余裕で、CONNECT よりずっと短い
     assert!(
-        began.elapsed() < Duration::from_secs(6),
-        "期限内に拒否する: {:?}",
+        began.elapsed() < Duration::from_secs(2),
+        "起動の失敗で即座に拒否する: {:?}",
         began.elapsed()
     );
     assert_eq!(ask("ls -la"), json!({}));

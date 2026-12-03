@@ -15,12 +15,12 @@ pub const SCRIPT: &str = include_str!("analyzer.ps1");
 const CONVENTION: &str = "v1";
 /// 常駐が最後の要求から自終了するまでの秒数
 const IDLE_SECS: u32 = 600;
-/// 起動後にパイプへ接続できるまでの上限
-const CONNECT: Duration = Duration::from_secs(3);
-/// 接続後に応答を受けるまでの上限
-const REQUEST: Duration = Duration::from_secs(2);
-/// 全体の上限
-const TOTAL: Duration = Duration::from_secs(5);
+/// 起動後にパイプへ接続できるまでの上限（Linux ランナーの pwsh は初回起動が3秒を超えることがある）
+const CONNECT: Duration = Duration::from_secs(6);
+/// 接続後に応答を受けるまでの上限（初回の応答が2秒を超えることがある）
+const REQUEST: Duration = Duration::from_secs(3);
+/// 全体の上限（入口の安全網 `hook::DEADLINE` はこれより長くする）
+const TOTAL: Duration = Duration::from_secs(8);
 /// 未待受・混雑の再試行間隔
 const RETRY: Duration = Duration::from_millis(20);
 
@@ -95,10 +95,14 @@ impl Client {
                 Attempt::Reply(r) => return Some(r),
                 Attempt::Failed => return None,
                 Attempt::Absent => {
-                    let at = *spawned_at.get_or_insert_with(|| {
-                        self.spawn(&mut trace);
-                        Instant::now()
-                    });
+                    if spawned_at.is_none() {
+                        // pwsh が無いなど起動できないときは、CONNECT まで待たずに拒否する
+                        if !self.spawn(&mut trace) {
+                            return None;
+                        }
+                        spawned_at = Some(Instant::now());
+                    }
+                    let at = spawned_at.unwrap_or_else(Instant::now);
                     if at.elapsed() > CONNECT {
                         note(&mut trace, || "CONNECT の期限切れ".into());
                         return None;
@@ -112,8 +116,8 @@ impl Client {
         None
     }
 
-    /// pwsh を切り離して起動する。標準入出力は null。起動できなくても、接続の期限切れとして扱う
-    fn spawn(&self, trace: &mut Option<&mut Trace>) {
+    /// pwsh を切り離して起動する。標準入出力は null。起動できたかを返す
+    fn spawn(&self, trace: &mut Option<&mut Trace>) -> bool {
         let mut cmd = self.command();
         detach(&mut cmd);
         if let Some(t) = trace.as_deref_mut() {
@@ -122,9 +126,11 @@ impl Client {
         let _guard = StdHandlesPrivate::new();
         let began = Instant::now();
         let result = cmd.spawn();
+        let started = result.is_ok();
         if let Some(t) = trace.as_deref_mut() {
             t.spawned(result, began.elapsed());
         }
+        started
     }
 
     /// 常駐の起動コマンド。作業フォルダーは固定の場所にし、フック起動時の作業フォルダーを常駐が握り続けて削除・改名を妨げないようにする
