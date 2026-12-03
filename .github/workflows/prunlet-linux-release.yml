@@ -104,6 +104,9 @@ jobs:
           export TMPDIR="$RUNNER_TEMP/cargo-test-tmp"
           mkdir "$TMPDIR"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-test-target"
+          cargo test --locked --lib --no-run
+          # 新しいVMで最初のpwshはディスクのキャッシュが冷えていて、常駐の冷起動テストの期限を超えるため、テストの直前に1回温める。
+          pwsh -NoProfile -NonInteractive -Command '$null = Get-Date | ConvertTo-Json -Compress'
           cargo test --locked --lib
           cargo test --locked --test localization
       - name: Build and package

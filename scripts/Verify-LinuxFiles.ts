@@ -137,7 +137,7 @@ cases.push("hook-refusal-and-configuration-preservation");
 // 規則表の全行の単体テストは`cargo test --lib protocol::hook`（build.rsが行ごとの#[test]を生成）が担い、ここは実プロセスの入口と拒否文の書式を確かめる。
 // ケースの実行は文字列をhookへ渡すだけで、実行はしない。exec_command（shell=sh）とBashの両方を検査し、
 // 拒否の応答は区分と検知した語を含むこと、通過の応答は空のJSONであること、ファイルfixtureが変更されないことまで確認する。
-const ruleRows: { id: string; tool: string; shell: string | null; input: string; expect: string; category: string; token?: string }[] = JSON.parse(
+const ruleRows: { id: string; os?: string; tool: string; shell: string | null; input: string; expect: string; category: string; token?: string }[] = JSON.parse(
   await readFile(join(import.meta.dir, "..", "src", "rust", "protocol", "hook", "rules.json"), "utf8"));
 // 単体テスト用の固定CLIパス・設定パス（C:\fixture\prunlet.exe・C:\fixture\config.json）を、検証対象のexeと設定のパスへ置き換える。実プロセスは検証対象のexeしか信頼しない。
 // EncodedCommand の中身（UTF-16LE の Base64）も復号して置き換え、同じ形のまま再符号化して流す（skipしない）。
@@ -148,7 +148,8 @@ const convertFixturePaths = (text: string) => swapFixturePaths(text.replace(/[A-
   return Buffer.from(swapFixturePaths(decoded), "utf16le").toString("base64");
 }));
 const posixCases = ruleRows
-  .filter((row) => row.tool === "Bash" && row.shell === null)
+  // `"os":"windows"` の行は Windows でしか成り立たない期待値（build.rs も cfg(windows) で生成する）なので、ここでも流さない。
+  .filter((row) => row.tool === "Bash" && row.shell === null && row.os === undefined)
   .map((row) => ({
     name: row.id,
     command: convertFixturePaths(row.input),
