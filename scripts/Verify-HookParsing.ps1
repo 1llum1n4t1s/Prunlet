@@ -5,10 +5,17 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$ReportPath,
     # 開発者固有の既定値は持たない。検証するPrunlet設定の絶対パスを明示する。
-    [Parameter(Mandatory)][string]$ConfigPath
+    [Parameter(Mandatory)][string]$ConfigPath,
+    # 本人が HKLM\SOFTWARE\Prunlet\Hook の ElevatedExecutables（REG_MULTI_SZ）へ登録済みの実行ファイル（規則 E1 の許可形の検証に使う）。未登録なら失敗する（skip しない）。
+    [Parameter(Mandatory)][string]$ElevatedExecutable
 )
 
 $ErrorActionPreference = 'Stop'
+# 昇格起動の許可形は、フックの実プロセスが HKLM の登録を読む。登録が無いまま許可形の行を流すと意味がないため、先に確かめて失敗させる。
+if ($ElevatedExecutable -notmatch '^[A-Za-z]:\\([A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*\\)*[A-Za-z0-9_.-]+( [A-Za-z0-9_.-]+)*\.exe$') { throw "ElevatedExecutable must be an absolute .exe path (spaces only between words): $ElevatedExecutable" }
+$registeredElevated = @()
+try { $registeredElevated = @(Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Prunlet\Hook' -Name 'ElevatedExecutables') } catch { throw "HKLM:\SOFTWARE\Prunlet\Hook ElevatedExecutables is not registered: $($_.Exception.Message)" }
+if (@($registeredElevated | Where-Object { [string]::Equals([string]$_, $ElevatedExecutable, [StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) { throw "ElevatedExecutable is not registered in HKLM:\SOFTWARE\Prunlet\Hook ElevatedExecutables: $ElevatedExecutable" }
 foreach ($path in @($ExecutablePath, $OutputDirectory, $ReportPath, $ConfigPath)) {
     if (![IO.Path]::IsPathFullyQualified($path)) { throw "Absolute path required: $path" }
 }
@@ -1120,13 +1127,17 @@ if ($posixCases.Count -eq 0) { throw 'Hook rule cases are empty.' }
 # 単体テスト用の固定CLIパス・設定パス（C:\fixture\prunlet.exe・C:\fixture\config.json）を、検証対象のexeと設定のパスへ置き換える。実プロセスは検証対象のexeしか信頼しない。
 # 平文の入力に加えて、EncodedCommandの中身（UTF-16LEのBase64）も復号して置き換え、同じ形のまま再符号化する（skipせず、同じ形で実プロセスに通す）。
 function Update-FixturePathText([string]$s) {
-    $s.Replace('C:\fixture\prunlet.exe', $ExecutablePath, [StringComparison]::OrdinalIgnoreCase).Replace('C:\fixture\config.json', $ConfigPath, [StringComparison]::OrdinalIgnoreCase)
+    $s = $s.Replace('C:\fixture\prunlet.exe', $ExecutablePath, [StringComparison]::OrdinalIgnoreCase).Replace('C:\fixture\config.json', $ConfigPath, [StringComparison]::OrdinalIgnoreCase)
+    # 昇格起動の登録パスに空白があると素の語が割れるので、引用の外の出現だけ二重引用で包む（引用の中はそのまま置き換える）
+    $elevatedText = if ($ElevatedExecutable.Contains(' ')) { '"' + $ElevatedExecutable + '"' } else { $ElevatedExecutable }
+    $s = [regex]::Replace($s, '(?i)(?<![''"])C:\\fixture\\elevated\.exe', { param($m) $elevatedText })
+    $s.Replace('C:\fixture\elevated.exe', $ElevatedExecutable, [StringComparison]::OrdinalIgnoreCase)
 }
 function Convert-FixturePaths([string]$text) {
     $encoded = [regex]::Replace($text, '[A-Za-z0-9+/]{16,}={0,2}', {
         param($m)
         try { $decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($m.Value)) } catch { return $m.Value }
-        if ($decoded -notmatch '(?i)C:\\fixture\\(prunlet\.exe|config\.json)') { return $m.Value }
+        if ($decoded -notmatch '(?i)C:\\fixture\\(prunlet\.exe|config\.json|elevated\.exe)') { return $m.Value }
         [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Update-FixturePathText $decoded)))
     })
     Update-FixturePathText $encoded

@@ -7,6 +7,7 @@ use std::{io, path::Path, sync::mpsc, time::Duration};
 
 mod cmd;
 mod command;
+mod elevate;
 mod model;
 mod posix;
 mod powershell;
@@ -203,6 +204,8 @@ struct Job {
     cli: String,
     config: String,
     client: Client,
+    /// 本人が登録した昇格起動の許可リスト（空なら昇格起動は固定形だけ）
+    allow: Vec<String>,
 }
 
 impl Job {
@@ -213,12 +216,13 @@ impl Job {
 
     /// 決めた系統の外部の解析器（POSIX は brush-parser、PowerShell は常駐の Parser）で本文を判定する
     fn read_as(&self, src: &str) -> Verdict {
-        let mut analyzer = Analyzer::new(self.client.clone(), &self.cli, &self.config);
+        let mut analyzer = Analyzer::new(self.client.clone(), &self.cli, &self.config, &self.allow);
         match self.mode {
             Mode::PowerShell => analyzer.analyze(
                 &PsRequest {
                     code: src,
                     sentinel: false,
+                    elevation: true,
                 },
                 0,
             ),
@@ -265,7 +269,7 @@ fn guarded(job: Job) -> Verdict {
 
 /// フックの入力を判定する。製品の入口（常駐の PowerShell 解析器は塩なしの1つ）
 fn inspect(input: &Value, config: &Path, cli: &Path) -> Result<Value> {
-    inspect_with(input, config, cli, Client::new(""))
+    inspect_with(input, config, cli, Client::new(""), elevate::registered())
 }
 
 /// 開発用の照合（`examples/hook_corpus.rs`）が読む拒否の内訳
@@ -306,6 +310,7 @@ pub fn dev_verdict(
         cli: cli.to_string_lossy().into_owned(),
         config: config.to_string_lossy().into_owned(),
         client: Client::new(salt),
+        allow: Vec::new(),
     };
     guarded(job).err().map(DevReject::from)
 }
@@ -330,7 +335,13 @@ fn commands_of(arguments: &Value) -> Result<Vec<String>> {
 }
 
 /// T1: 対象のツールか。T2: 検査できない形は拒否。T3: `command`・`cmd` を両方検査
-fn inspect_with(input: &Value, config: &Path, cli: &Path, client: Client) -> Result<Value> {
+fn inspect_with(
+    input: &Value,
+    config: &Path,
+    cli: &Path,
+    client: Client,
+    allow: Vec<String>,
+) -> Result<Value> {
     if !input.is_object() {
         bail!("Hook input must be an object.");
     }
@@ -356,6 +367,7 @@ fn inspect_with(input: &Value, config: &Path, cli: &Path, client: Client) -> Res
         cli: cli.to_string_lossy().into_owned(),
         config: config.to_string_lossy().into_owned(),
         client,
+        allow,
     };
     match guarded(job) {
         Ok(()) => Ok(json!({})),

@@ -1,6 +1,7 @@
 //! PowerShell 本文の判定。常駐解析器（analyzer.ps1）が返す事象（コマンド・メソッド呼び出し）を、共通の判定表（command.rs）へ渡す。
 //! 規則: S1 構文エラー、S2 削除語、S3 iex、S4 動的な名前、S5 危険なメソッド、S7 Start-Process、S8 既定値の注入、
-//! S9 静的な末尾、S11 解析器不在、W4 動的値が単引用の文字列定数の中だけなら許可。
+//! S9 静的な末尾、S11 解析器不在、W4 動的値が単引用の文字列定数の中だけなら許可、
+//! E1 本人が HKLM に登録した実行ファイルだけの昇格起動（S7 の拒否だけを外す）。
 mod admin;
 mod client;
 mod guard;
@@ -22,19 +23,21 @@ use serde_json::Value;
 /// W4 で動的な値の代わりに本文へ置く名前（`wrap.rs` と同じ）
 const W4_NAME: &str = "QQDYNQQ";
 
-/// 常駐の解析器を使う `PsAnalyzer`。`cli`・`config` は管理者起動の固定形の照合に使う。
+/// 常駐の解析器を使う `PsAnalyzer`。`cli`・`config` は管理者起動の固定形の照合に、`allow` は本人が登録した昇格起動の許可リスト（規則 E1）に使う。
 pub struct Analyzer {
     client: Client,
     cli: String,
     config: String,
+    allow: Vec<String>,
 }
 
 impl Analyzer {
-    pub fn new(client: Client, cli: &str, config: &str) -> Analyzer {
+    pub fn new(client: Client, cli: &str, config: &str, allow: &[String]) -> Analyzer {
         Analyzer {
             client,
             cli: cli.into(),
             config: config.into(),
+            allow: allow.to_vec(),
         }
     }
 }
@@ -89,13 +92,29 @@ impl PsAnalyzer for Analyzer {
             );
         };
         let (cli, config) = (self.cli.clone(), self.config.clone());
+        // 入れ子の pwsh が `-NoProfile` でなければ、プロファイルで引数を足されうるので E1 を使わない
+        let allow = if req.elevation {
+            self.allow.clone()
+        } else {
+            Vec::new()
+        };
+        let trust = Trust {
+            config: &config,
+            allow: &allow,
+        };
         let mut cx = Ctx::new(&cli, self, Interp::PowerShell);
-        judge_reply(&mut cx, &reply, req, &config, depth)
+        judge_reply(&mut cx, &reply, req, &trust, depth)
     }
 }
 
+/// 管理者起動の判定に使う、配置済みの設定と登録済みの許可リスト
+struct Trust<'a> {
+    config: &'a str,
+    allow: &'a [String],
+}
+
 /// 解析器の応答（構文エラー・事象の列）を判定する。構文エラーはどの系統でも拒否する（S1）
-fn judge_reply(cx: &mut Ctx, reply: &Value, req: &PsRequest, config: &str, depth: u32) -> Verdict {
+fn judge_reply(cx: &mut Ctx, reply: &Value, req: &PsRequest, trust: &Trust, depth: u32) -> Verdict {
     if reply["err"] == 1 {
         return cx.deny(cat::SYNTAX, "S1", req.code);
     }
@@ -115,23 +134,24 @@ fn judge_reply(cx: &mut Ctx, reply: &Value, req: &PsRequest, config: &str, depth
     }
     events
         .iter()
-        .try_for_each(|ev| judge_event(cx, ev, req.sentinel, config, depth))
+        .try_for_each(|ev| judge_event(cx, ev, req.sentinel, trust, depth))
 }
 
-fn judge_event(cx: &mut Ctx, ev: &Value, sentinel: bool, config: &str, depth: u32) -> Verdict {
+fn judge_event(cx: &mut Ctx, ev: &Value, sentinel: bool, trust: &Trust, depth: u32) -> Verdict {
     match ev["k"].as_str() {
-        Some("c") => judge_command(cx, ev, sentinel, config, depth),
+        Some("c") => judge_command(cx, ev, sentinel, trust, depth),
         Some("m") => cx.deny(cat::PS_METHOD, "S5", ev["name"].as_str().unwrap_or("")),
         Some("d") => cx.deny(cat::PS_DEFAULTS, "S8", "$PSDefaultParameterValues"),
         _ => cx.deny(cat::PS_UNAVAILABLE, "S11", "unknown analyzer event"),
     }
 }
 
-fn judge_command(cx: &mut Ctx, ev: &Value, sentinel: bool, config: &str, depth: u32) -> Verdict {
-    if admin::is_admin_start(ev, cx.cli, config) {
+fn judge_command(cx: &mut Ctx, ev: &Value, sentinel: bool, trust: &Trust, depth: u32) -> Verdict {
+    if admin::is_admin_start(ev, cx.cli, trust.config) {
         return Ok(());
     }
-    if admin::is_elevated_start(ev) {
+    // 登録済みの実行ファイルの昇格起動（E1）は S7 の拒否だけを外し、下の他の規則は通す
+    if admin::is_elevated_start(ev) && !admin::is_allowed_elevation(ev, cx.cli, trust.allow) {
         return cx.deny(cat::PS_ELEVATE, "S7", "Start-Process -Verb");
     }
     let mut name = to_arg(&ev["n"], sentinel);

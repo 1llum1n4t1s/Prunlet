@@ -36,8 +36,8 @@
 - cmd.exeで括弧が特別なのは文の先頭と括弧塊の中だけで、`pwsh -c [IO.File]::Delete('x')`の括弧は本文の一部になる。そのため`(`・`)`で切った読みと、`&`・`|`・改行だけで切った生の読みの両方で、呼び出し先の後ろを本文として再検査する。組み込み・外部プログラム・生の3通りの読みはそれぞれ独立に最後まで走査し、どれかが拒否なら拒否する。
 - `pwsh`のオプションは、値の有無が名前で決まらない別名・未知の名前（`-ep`・`-if`・`-of`・`-CustomPipeName`など）を、値あり・値なしの両方の解釈で本文を解析し、どちらかが拒否なら拒否する（`wrap.rs`の`Arity::Either`）。
 - パイプの前が`echo`なら、その引数を後ろの文の標準入力の本文として検査する。それ以外のパイプと`<`は動的な入力として扱う。
-- `if`・`for`・`call`・`start`は特別な規則を持たず、文の中の削除語（C2）と呼び出し先で拒否する。`start`・`Start-Process`は[PowerShell解析](hook-powershell-analyzer.md)の管理者起動の固定形だけを通す。
+- `if`・`for`・`call`・`start`は特別な規則を持たず、文の中の削除語（C2）と呼び出し先で拒否する。`start`・`Start-Process`は[PowerShell解析](hook-powershell-analyzer.md)の管理者起動の固定形と、[許可リストによる昇格](hook-powershell-analyzer.md#許可リストによる昇格)だけを通す。
 
 ## 管理者起動と信頼
 
-prunletの信頼はC1の一致だけで、`prunlet`のようなパスなしの名前は信頼せず、引数の語は[G1](hook-posix-parsing.md#判定表commandrs)の対象になる。管理者起動（`Start-Process cmd -Verb RunAs`の固定形）の許可は[PowerShell解析](hook-powershell-analyzer.md#管理者起動の固定形)に置く。
+prunletの信頼はC1の一致だけで、`prunlet`のようなパスなしの名前は信頼せず、引数の語は[G1](hook-posix-parsing.md#判定表commandrs)の対象になる。管理者起動（`Start-Process cmd -Verb RunAs`の固定形と、レジストリの許可リストに登録した実行ファイル）の許可は[PowerShell解析](hook-powershell-analyzer.md#管理者起動の固定形)と[許可リストによる昇格](hook-powershell-analyzer.md#許可リストによる昇格)に置く。

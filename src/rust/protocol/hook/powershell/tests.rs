@@ -16,12 +16,14 @@ fn deep_nesting_is_rejected_before_asking_the_analyzer() {
         Client::with_idle("never-started", 1).with_program("prunlet-no-such-program"),
         CLI,
         CONFIG,
+        &[],
     );
     let code = "(".repeat(70);
     let v = a.analyze(
         &PsRequest {
             code: &code,
             sentinel: false,
+            elevation: true,
         },
         0,
     );
@@ -34,7 +36,14 @@ fn missing_pwsh_rejects_only_inputs_that_need_it() {
     let client = Client::with_idle("missing-pwsh", 1).with_program("prunlet-no-such-program");
     let ask = |command: &str| {
         let input = json!({"tool_name": "Bash", "tool_input": {"command": command}});
-        inspect_with(&input, Path::new(CONFIG), Path::new(CLI), client.clone()).unwrap()
+        inspect_with(
+            &input,
+            Path::new(CONFIG),
+            Path::new(CLI),
+            client.clone(),
+            Vec::new(),
+        )
+        .unwrap()
     };
     let began = Instant::now();
     let denied = ask("pwsh -Command 'Get-Date'");
@@ -96,7 +105,11 @@ fn resident_expires_after_idle_and_restarts() {
     assert!(!client.is_listening(), "idle 後に終了している");
     let mut restart = Trace::new(&client);
     let reply = client.request_traced("Get-Date", false, &mut restart);
-    assert!(reply.is_some(), "終了後の要求で再起動する\n{}", restart.report());
+    assert!(
+        reply.is_some(),
+        "終了後の要求で再起動する\n{}",
+        restart.report()
+    );
     // idle 終了した常駐はソケットを残すため、Unix では接続拒否のあとに起動する
     #[cfg(unix)]
     {
