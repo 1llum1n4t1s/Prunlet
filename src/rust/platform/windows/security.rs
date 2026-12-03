@@ -281,29 +281,30 @@ unsafe fn verify_private_security_core(
         Ok(())
     }
 }
+/// `relative.rs`と共有するNT API用の構造体と宣言。
 #[repr(C)]
-struct UnicodeString {
-    length: u16,
-    maximum_length: u16,
-    buffer: *mut u16,
+pub(super) struct UnicodeString {
+    pub(super) length: u16,
+    pub(super) maximum_length: u16,
+    pub(super) buffer: *mut u16,
 }
 #[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root: HANDLE,
-    name: *mut UnicodeString,
-    attributes: u32,
-    security: PSECURITY_DESCRIPTOR,
-    qos: *mut c_void,
+pub(super) struct ObjectAttributes {
+    pub(super) length: u32,
+    pub(super) root: HANDLE,
+    pub(super) name: *mut UnicodeString,
+    pub(super) attributes: u32,
+    pub(super) security: PSECURITY_DESCRIPTOR,
+    pub(super) qos: *mut c_void,
 }
 #[repr(C)]
-struct IoStatusBlock {
-    status: usize,
-    information: usize,
+pub(super) struct IoStatusBlock {
+    pub(super) status: usize,
+    pub(super) information: usize,
 }
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtCreateFile(
+    pub(super) fn NtCreateFile(
         handle: *mut HANDLE,
         access: u32,
         attributes: *mut ObjectAttributes,
@@ -316,7 +317,7 @@ unsafe extern "system" {
         ea: *const c_void,
         ea_length: u32,
     ) -> i32;
-    fn RtlNtStatusToDosError(status: i32) -> u32;
+    pub(super) fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 pub fn create_private_file(path: &Path) -> Result<OwnedHandle> {
     create_private(path, false)
@@ -458,19 +459,14 @@ pub fn delete_fixed(handle: HANDLE, ignore_readonly: bool) -> Result<()> {
 /// 途中で停止していた。POSIX削除ではPrunletの削除handleを閉じた時点で元名が名前空間から外れるため、
 /// 外部の共有handleが残っていても名前の消失を確認できる。
 ///
-/// `posix_required`はハードリンクguardの経路で使う。guardは削除保留中の別名の変化を検査するため、
-/// POSIX削除を必須とし、非対応なら従来どおりエラーで止める。それ以外の経路では、POSIX削除に非対応の
-/// ファイルシステム（FAT・exFAT等）が設定自体を拒否した場合だけ、従来の削除設定を同じhandleへ要求する。
-/// 拒否された要求は削除を設定していないため、従来設定は結果不明な削除の再送には当たらない。
+/// POSIX削除に非対応のファイルシステム（FAT・exFAT等）が設定自体を拒否した場合だけ、
+/// 従来の削除設定を同じhandleへ要求する。拒否された要求は削除を設定していないため、
+/// 従来設定は結果不明な削除の再送には当たらない。
 #[expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "HANDLEはOSが検証するopaque値であり、呼出元メモリを参照しない"
 )]
-pub fn delete_permanent_fixed(
-    handle: HANDLE,
-    ignore_readonly: bool,
-    posix_required: bool,
-) -> Result<()> {
+pub fn delete_permanent_fixed(handle: HANDLE, ignore_readonly: bool) -> Result<()> {
     // FILE_DISPOSITION_DELETE(0x1) | FILE_DISPOSITION_POSIX_SEMANTICS(0x2)
     // | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE(0x10)
     let flags = 3u32 | if ignore_readonly { 0x10 } else { 0 };
@@ -489,7 +485,7 @@ pub fn delete_permanent_fixed(
     // ERROR_INVALID_FUNCTION(1)・ERROR_NOT_SUPPORTED(50)・ERROR_INVALID_PARAMETER(87)は、
     // FileDispositionInfoExまたはPOSIX semanticsを解釈できないファイルシステムが返す。
     let unsupported = matches!(error.raw_os_error(), Some(1 | 50 | 87));
-    if posix_required || !unsupported {
+    if !unsupported {
         return Err(error.into());
     }
     delete_fixed(handle, ignore_readonly)

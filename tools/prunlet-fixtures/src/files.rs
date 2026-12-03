@@ -14,7 +14,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FreeLibrary, GetLastError, HANDLE, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, FreeLibrary, HANDLE, INVALID_HANDLE_VALUE},
     Security::{
         GetKernelObjectSecurity, GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
         TokenUser,
@@ -368,115 +368,6 @@ fn case_sensitive(args: &Value, create: bool) -> Result<Value> {
     file.sync_all()?;
     Ok(json!({"created":true}))
 }
-fn file_times(args: &Value, change: bool) -> Result<Value> {
-    let path = absolute(field(args, "path")?)?;
-    let scope = absolute(field(args, "scope")?)?;
-    ensure!(within(&path, &scope), "Time fixture escaped its scope");
-    let _parents = pin_parents(path.parent().context("Missing fixture parent")?)?;
-    let handle = open(&path, if change { 0x180 } else { 0x80 }, 7)?;
-    ensure!(
-        identity(handle.0)? == field(args, "expectedId")?,
-        "Time fixture identity changed"
-    );
-    let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
-    if unsafe {
-        GetFileInformationByHandleEx(
-            handle.0,
-            FileBasicInfo,
-            (&mut basic as *mut FILE_BASIC_INFO).cast(),
-            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if change {
-        basic.ChangeTime = basic
-            .ChangeTime
-            .checked_add(100_000_000)
-            .context("Fixture change time overflow")?;
-        if unsafe {
-            SetFileInformationByHandle(
-                handle.0,
-                FileBasicInfo,
-                (&basic as *const FILE_BASIC_INFO).cast(),
-                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-    }
-    Ok(
-        json!({"CreationTime":basic.CreationTime,"LastAccessTime":basic.LastAccessTime,"LastWriteTime":basic.LastWriteTime,"ChangeTime":basic.ChangeTime,"Attributes":basic.FileAttributes}),
-    )
-}
-fn listed_change_time(args: &Value) -> Result<Value> {
-    let path = absolute(field(args, "path")?)?;
-    let scope = absolute(field(args, "scope")?)?;
-    ensure!(within(&path, &scope), "Directory fixture escaped its scope");
-    let _parents = pin_parents(path.parent().context("Missing fixture parent")?)?;
-    let handle = open(&path, 0x81, 7)?;
-    ensure!(
-        identity(handle.0)? == field(args, "expectedId")?,
-        "Directory fixture identity changed"
-    );
-    let expected = field(args, "name")?;
-    ensure!(
-        !expected.contains(['\\', '/']) && !expected.is_empty(),
-        "Invalid entry name"
-    );
-    let mut data = vec![0u8; 65536];
-    let mut first = true;
-    for _ in 0..65536 {
-        let class = if first { 20 } else { 19 };
-        first = false;
-        if unsafe {
-            GetFileInformationByHandleEx(
-                handle.0,
-                class,
-                data.as_mut_ptr().cast(),
-                data.len() as u32,
-            )
-        } == 0
-        {
-            let error = unsafe { GetLastError() };
-            if error == 18 {
-                bail!("Fixture directory member missing");
-            }
-            return Err(std::io::Error::from_raw_os_error(error as i32).into());
-        }
-        let mut offset = 0usize;
-        loop {
-            ensure!(offset <= data.len() - 88, "Malformed directory entry");
-            let read_u32 = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
-            let next = read_u32(offset) as usize;
-            let len = read_u32(offset + 60) as usize;
-            ensure!(
-                len % 2 == 0 && len <= data.len() - offset - 88,
-                "Malformed directory name"
-            );
-            let words: Vec<u16> = data[offset + 88..offset + 88 + len]
-                .chunks_exact(2)
-                .map(|v| u16::from_le_bytes([v[0], v[1]]))
-                .collect();
-            if String::from_utf16(&words)? == expected {
-                return Ok(json!(i64::from_le_bytes(
-                    data[offset + 32..offset + 40].try_into()?
-                )));
-            }
-            if next == 0 {
-                break;
-            }
-            ensure!(
-                next >= 88 && next <= data.len() - offset,
-                "Malformed directory continuation"
-            );
-            offset += next;
-        }
-    }
-    bail!("Fixture directory enumeration exceeded its bound")
-}
 fn open(path: &Path, access: u32, share: u32) -> Result<Handle> {
     let name = wide_path(path)?;
     let handle = unsafe {
@@ -623,7 +514,7 @@ fn deny_descriptor(original: &[u8], mask: u32) -> Result<Vec<u8>> {
     acl.extend_from_slice(&sid);
     acl.extend_from_slice(&original[offset + 8..offset + acl_size]);
     let mut descriptor = original.to_vec();
-    while descriptor.len() % 4 != 0 {
+    while !descriptor.len().is_multiple_of(4) {
         descriptor.push(0);
     }
     let new_offset: u32 = descriptor
@@ -658,7 +549,7 @@ fn set_lease_dacl(handle: HANDLE, descriptor: &[u8]) -> Result<()> {
     }
     set_dacl(handle, &input)
 }
-fn descriptor_sid<'a>(descriptor: &'a [u8], offset_at: usize) -> Result<&'a [u8]> {
+fn descriptor_sid(descriptor: &[u8], offset_at: usize) -> Result<&[u8]> {
     ensure!(descriptor.len() >= 20, "Security descriptor is too short");
     let offset = u32::from_le_bytes(descriptor[offset_at..offset_at + 4].try_into()?) as usize;
     ensure!(
@@ -1307,9 +1198,6 @@ pub fn dispatch(op: &str, args: &Value) -> Result<Value> {
         }
         "file.case_sensitive.query" => case_sensitive(args, false),
         "file.case_sensitive.create" => case_sensitive(args, true),
-        "file.times.read" => file_times(args, false),
-        "file.times.change" => file_times(args, true),
-        "file.times.listed_change" => listed_change_time(args),
         "file.open_error" => {
             let path = absolute(field(args, "path")?)?;
             let access = args

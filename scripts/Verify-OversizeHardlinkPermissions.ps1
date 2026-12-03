@@ -9,8 +9,8 @@ param(
     [switch]$Execute
 )
 $ErrorActionPreference='Stop'
-# 想定する失敗: denyが実効せずguardを試せない、DELETE/属性も拒否される、
-# 単一rootまたはその内部の2 aliasで失敗、同一batchの不確かな削除を成功と報告、survivorの
+# 想定する失敗: denyが実効せず読み取り拒否のsurvivorを試せない、DELETE/属性も拒否される、
+# 単一rootまたはその内部の2 aliasで失敗、全rootの永久削除成功が崩れる、survivorの
 # ID・内容・完全ACL破損、操作記録生成、不明結果再送、sparse回収不能。
 # 元の完全O/G/Dはdeny設定前にreportへ保存し、denyしたACLも保持する。
 # 終了時はfixtureを保持し、残存sparseだけ元の証拠と単独リンク・prefix・
@@ -167,27 +167,15 @@ function Test-Scenario([string]$Mode,[ValidateSet('one','two-roots','same-root')
         $script:observed.survivor=@{node=$after; sha256=$afterHash; accessProbe=$afterProbe; pathIdentity=(Get-FileFixtureIdentity -Path ($survivor))}
         Assert-R ($after.Id -ceq $original[0].Id -and $script:observed.survivor.pathIdentity -ceq $original[0].Id -and $after.SecurityBase64 -ceq $deniedNode.SecurityBase64 -and $afterHash -ceq $beforeHash) 'Survivor ID, complete ACL or content changed.'
         Assert-Deny $afterProbe
-        if ($Mode -eq 'mcp') { Assert-R ([bool]$rpc.result.isError -eq $Multiple) 'MCP error flag differs from expected outcome.' }
-        else { Assert-R (($response.exitCode -ne 0) -eq $Multiple) 'CLI exit code differs from expected outcome.' }
-        if ($Multiple) {
-            Assert-R ($null -ne $response.json -and @($response.json.items).Count -eq 2) 'Two input results required.'
-            $firstStatus=$response.json.items[0].status
-            Assert-R ($firstStatus -in @('permanently_deleted','ambiguous')) 'Unexpected first root status.'
-            $statuses=if($firstStatus -ceq 'permanently_deleted'){@('permanently_deleted','ambiguous')}else{@('ambiguous','permanently_deleted')}
-        } else { $statuses=@('permanently_deleted') }
+        # ハードリンク保護は廃止済み。全rootが同じ結果で永久削除され、残るのはsurvivorの1リンクだけになる。
+        if ($Mode -eq 'mcp') { Assert-R (![bool]$rpc.result.isError) 'MCP reported an error for hardlinked oversized roots.' }
+        else { Assert-R ($response.exitCode -eq 0) 'CLI exit code differs from expected success.' }
+        if ($Multiple) { Assert-R ($null -ne $response.json -and @($response.json.items).Count -eq 2) 'Two input results required.' }
+        $statuses=[string[]]@($paths | ForEach-Object {'permanently_deleted'})
         Assert-WireR $response $paths $statuses
-        if ($Multiple) {
-            $successIndex=if($statuses[0] -ceq 'permanently_deleted'){0}else{1}
-            $ambiguousIndex=1-$successIndex
-            $successRoot=$rootProofs[$successIndex]; $ambiguousRoot=$rootProofs[$ambiguousIndex]
-            Assert-R ($response.json.items[$ambiguousIndex].error -match '(?i)(prior hardlink deletion|hardlink.*(?:guard|uncertain|confirmed))') 'Ambiguous result did not identify the missing shared-link guard.'
-            Assert-R (!(Test-Path -LiteralPath $successRoot.path)) 'Successfully deleted oversized root remained.'
-            Assert-R ([IO.Directory]::Exists($ambiguousRoot.path) -and (Get-FileFixtureIdentity -Path ($ambiguousRoot.path)) -ceq $ambiguousRoot.id) 'Ambiguous root is missing or its identity changed.'
-            $ambiguousAlias=Join-Path $ambiguousRoot.path 'shared'
-            Assert-R ([IO.File]::Exists($ambiguousAlias) -and (Get-FileFixtureIdentity -Path ($ambiguousAlias)) -ceq $original[0].Id) 'Ambiguous root shared alias is missing or its identity changed.'
-            $script:observed.rootOutcomes=@{successIndex=$successIndex; successRoot=$successRoot; ambiguousIndex=$ambiguousIndex; ambiguousRoot=$ambiguousRoot; ambiguousAlias=$ambiguousAlias; sharedIdentity=$original[0].Id}
-        } else { Assert-R (!(Test-Path -LiteralPath $roots[0])) 'Oversized root remained.' }
-        Assert-R ($after.NumberOfLinks -eq $(if($Multiple){2}else{1})) 'Survivor link count differs.'
+        foreach ($rp in $rootProofs) { Assert-R (!(Test-Path -LiteralPath $rp.path)) 'Oversized root remained.' }
+        $script:observed.rootOutcomes=@{roots=$rootProofs; sharedIdentity=$original[0].Id}
+        Assert-R ($after.NumberOfLinks -eq 1) 'Survivor link count differs.'
         foreach ($rp in $rootProofs) { Assert-R (@(New-BinItems $rp.id $rp.prior).Count -eq 0) 'Oversized folder appeared in Bin.' }
         No-FileRecordsR $scope
     } catch { $failure=$_.Exception.ToString(); $script:observed.bodyError=$failure }

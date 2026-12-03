@@ -244,6 +244,6 @@ Test-Case 'mcp-backend-failures-release-dispatch' {
  $script:Evidence=@{shippingMcp=$transcript;backendErrors=4;sourceBefore=$sourceBefore;metadataBefore=$metadataBefore;metadataAfterRestore=$metadataRestored}
 }
 $passed=@($results|Where-Object {$_.passed}).Count;$failed=@($results|Where-Object {!$_.passed}).Count
-Save-Json $ReportPath @{schema=1;scope='Deterministic Core claim probe and separate shipping CLI/MCP processes';binding=$binding;passed=$passed;failed=$failed;results=@($results);retainedDirectory=$OutputDirectory;coverageNote='Recordless file E2E separately covers all-preflight preservation, input order, hardlinks and process worker cap; this runner does not report the removed legacy suite as executed.'}
+Save-Json $ReportPath @{schema=1;scope='Deterministic Core claim probe and separate shipping CLI/MCP processes';binding=$binding;passed=$passed;failed=$failed;results=@($results);retainedDirectory=$OutputDirectory;coverageNote='Recordless file E2E separately covers all-preflight preservation, input order and process worker cap; this runner does not report the removed legacy suite as executed.'}
 if($failed){exit 1}
 } finally { foreach($pin in $pins){$pin.Dispose()};$env:TEMP=$oldTemp;$env:TMP=$oldTmp }

@@ -211,7 +211,7 @@ pub fn execute(
             command == "registry-session",
             "Unknown registry session command."
         );
-        return windows::serve(config, args);
+        windows::serve(config, args)
     }
     #[cfg(not(windows))]
     {
@@ -1512,11 +1512,12 @@ mod windows {
             drop(crate::platform::windows::security::create_private_directory(&root)?);
             let metadata = root.join("metadata");
             drop(crate::platform::windows::security::create_private_directory(&metadata)?);
-            let mut data = crate::config::ConfigData::default();
-            data.backup_directory = metadata.to_string_lossy().into();
-            data.registry_scope = "nativeWindows".into();
-            data.registry_session_file =
-                Some(root.join("descriptor.json").to_string_lossy().into());
+            let data = crate::config::ConfigData {
+                backup_directory: metadata.to_string_lossy().into(),
+                registry_scope: "nativeWindows".into(),
+                registry_session_file: Some(root.join("descriptor.json").to_string_lossy().into()),
+                ..Default::default()
+            };
             let config = Config {
                 path: root.join("config.json"),
                 data,
@@ -1626,7 +1627,7 @@ mod windows {
                             "CLI fixture accept timed out"
                         );
                         if case == "malformed-json" {
-                            send_bytes(pipe.raw(), &mut [b'{'])?;
+                            send_bytes(pipe.raw(), &mut b"{".to_vec())?;
                             let mut byte = 0;
                             let count = io(pipe.raw(), &mut byte, 1, false, 5000).unwrap_or(0);
                             ensure!(
@@ -1794,7 +1795,7 @@ mod windows {
                             "Test pipe accept timed out"
                         );
                         if case == "bad-challenge" {
-                            send_bytes(pipe.raw(), &mut [b'{'])?;
+                            send_bytes(pipe.raw(), &mut b"{".to_vec())?;
                         } else if case != "peer" {
                             let mut challenge_scope = scope;
                             if case == "scope" {

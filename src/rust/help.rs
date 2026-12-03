@@ -21,9 +21,6 @@ prunlet --config <absolute-json-path> init --backup-directory <directory>
 prunlet --config <absolute-json-path> validate-config
 prunlet --config <absolute-json-path> delete [--dry-run] [--recursive] -- <absolute-path> [...]
 prunlet --config <absolute-json-path> delete [--dry-run] [--recursive] --paths-file <absolute-json-file>
-prunlet --config <absolute-json-path> delete-queue [--recursive] -- <absolute-path> [...]
-prunlet --config <absolute-json-path> delete-queue-status <job-id>
-prunlet --config <absolute-json-path> delete-queue-cancel <job-id>
 prunlet --config <absolute-json-path> mcp
 prunlet --config <absolute-json-path> hook
 "#;
@@ -33,10 +30,6 @@ prunlet --config <absolute-json-path> init --backup-directory <directory>
 prunlet --config <absolute-json-path> validate-config
 prunlet --config <absolute-json-path> delete [--dry-run] [--recursive] -- <absolute-path> [...]
 prunlet --config <absolute-json-path> delete [--dry-run] [--recursive] --paths-file <absolute-json-file>
-prunlet --config <absolute-json-path> delete-queue [--recursive] -- <absolute-path> [...]
-prunlet --config <absolute-json-path> delete-queue [--recursive] --paths-file <absolute-json-file>
-prunlet --config <absolute-json-path> delete-queue-status <job-id>
-prunlet --config <absolute-json-path> delete-queue-cancel <job-id>
 prunlet --config <absolute-json-path> registry-delete --view <32|64> [--access-mode <normal|backupRestore>] [--value-name <literal-name> | --value-name=] [--recursive] [--dry-run] -- <registry-key-path>
 prunlet --config <absolute-json-path> registry-session --minutes <1..60> --assert-native-windows
 prunlet --config <absolute-json-path> registry-reconcile <operation-id>

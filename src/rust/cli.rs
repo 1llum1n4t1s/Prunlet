@@ -251,19 +251,13 @@ fn run_inner(args: &[String]) -> Result<i32> {
     });
     if command == "mcp" {
         ensure!(tail.is_empty(), "MCP accepts no arguments.");
-        // 管理下（current\から直接起動）では、launcher相当のjobを自分で作って待機キューの寿命を保つ。
-        // 管理外（従来のlauncher経由）では何もしない。確認・取得と導入処理の再試行は別スレッドで行い、適用はしない。
+        // 管理下（current\から直接起動）では、確認・取得と導入処理の再試行を別スレッドで行い、適用はしない。
         #[cfg(windows)]
         if crate::app_update::is_managed_exe() {
-            if let Err(error) = crate::platform::windows::process::adopt_own_launcher_job() {
-                eprintln!("Prunlet MCP could not create its own launcher job: {error}");
-                // 寿命を保証できないので、待機キューの受付は拒否する（通常の削除は使える）。
-                crate::platform::windows::process::mark_own_launcher_job_failed();
-            }
             std::thread::spawn(crate::app_update::mcp_background);
         }
         // Store版PowerShellのlauncherから起動された場合でも、launcherのjobへ入って寿命を揃える。
-        // 入れなくてもMCPは起動する（待機キューの受付だけが所属確認で拒否される）。
+        // 入れなくてもMCPは起動する。
         #[cfg(windows)]
         if let Err(error) = crate::platform::windows::process::join_mcp_launcher_job() {
             eprintln!("Prunlet MCP did not join its launcher job: {error}");
@@ -281,7 +275,7 @@ fn run_inner(args: &[String]) -> Result<i32> {
         &params,
         None,
     )?;
-    if matches!(command, "__delete-queue-worker" | "registry-session") {
+    if command == "registry-session" {
         return Ok(0);
     }
     let failed = command_failed(command, &value);
@@ -385,6 +379,9 @@ fn targets(args: &[String], offset: usize, limit: PathLimit) -> Result<Vec<Strin
     }
 }
 
+/// 廃止したキュー系コマンドへの明示エラー。用法エラーと同じ終了コード（1）で返す。
+const QUEUE_REMOVED: &str = "delete-queue was removed; locked targets now return failed. Close the application and run delete again.";
+
 fn parse_command(command: &str, args: &[String]) -> Result<Value> {
     match command {
         "delete" => {
@@ -405,39 +402,12 @@ fn parse_command(command: &str, args: &[String]) -> Result<Value> {
                 json!({"paths":targets(args,offset,PathLimit::Sync)?,"dryRun":dry_run,"recursive":recursive}),
             )
         }
-        "delete-queue" => {
-            let recursive = args.first().is_some_and(|a| a == "--recursive");
-            Ok(
-                json!({"paths":targets(args,usize::from(recursive),PathLimit::Queue)?,"recursive":recursive,"action":"enqueue"}),
-            )
-        }
-        "delete-queue-status" | "delete-queue-cancel" => {
-            ensure!(
-                args.len() == 1 && !args[0].trim().is_empty(),
-                "Use {command} <job-id>."
-            );
-            Ok(
-                json!({"jobId":args[0],"action":if command=="delete-queue-status" {"status"} else {"cancel"}}),
-            )
-        }
-        "__delete-queue-worker" => {
-            #[cfg(windows)]
-            ensure!(args.is_empty(), "Queue worker accepts no arguments.");
-            #[cfg(target_os = "macos")]
-            ensure!(args.len() <= 1, "Queue worker accepts one job id.");
-            Ok(match args.first() {
-                Some(id) => json!({"jobId":id}),
-                None => json!({}),
-            })
-        }
-        #[cfg(target_os = "macos")]
-        "__delete-queue-contact" => {
-            ensure!(
-                args.len() == 2 && matches!(args[1].as_str(), "status" | "cancel" | "probe"),
-                "Invalid macOS queue contact arguments."
-            );
-            Ok(json!({"jobId":args[0],"action":args[1]}))
-        }
+        // 待機キューは廃止した（1版の間だけ明示エラーを返す）。
+        "delete-queue"
+        | "delete-queue-status"
+        | "delete-queue-cancel"
+        | "__delete-queue-worker"
+        | "__delete-queue-contact" => bail!(QUEUE_REMOVED),
         "registry-delete" => parse_registry_delete(args),
         "restore" | "registry-restore" => {
             let (mut id, mut access) = (None, None);
@@ -775,6 +745,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// 廃止したキュー系コマンドは、明示エラーを用法エラーと同じ終了コード（1）で返す。
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn removed_queue_commands_return_explicit_error_with_usage_exit_code() {
+        for command in [
+            "delete-queue",
+            "delete-queue-status",
+            "delete-queue-cancel",
+            "__delete-queue-worker",
+            "__delete-queue-contact",
+        ] {
+            let error = parse_command(command, &[]).unwrap_err().to_string();
+            assert_eq!(error, QUEUE_REMOVED, "{command}");
+        }
+        // 引数付きでも同じ明示エラー。用法エラーと同じくparse_commandのErrで、run()が終了コード1へ写像する。
+        let removed =
+            parse_command("delete-queue", &["--".into(), r"C:\fixture".into()]).unwrap_err();
+        assert_eq!(removed.to_string(), QUEUE_REMOVED);
+        let usage = parse_command("delete", &[]).unwrap_err();
+        assert!(usage.to_string().starts_with("Use -- <absolute-path>"));
     }
 
     #[test]

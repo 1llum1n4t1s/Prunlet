@@ -70,7 +70,10 @@ fn absolute(s: &str) -> Result<PathBuf> {
     Ok(p)
 }
 fn owned(path: &Path, scope: &Path) -> Result<()> {
-    ensure!(is_strict_child(path, scope), "Sparse fixture escaped owned scope");
+    ensure!(
+        is_strict_child(path, scope),
+        "Sparse fixture escaped owned scope"
+    );
     Ok(())
 }
 fn open(path: &Path, access: u32, share: u32, flags: u32) -> Result<Handle> {
@@ -186,11 +189,13 @@ fn proof(h: HANDLE, path: &Path) -> Result<Value> {
         let next = u32at(&stream, offset) as usize;
         let size = u32at(&stream, offset + 4) as usize;
         ensure!(
-            size > 0 && size % 2 == 0 && size <= stream.len() - offset - 24,
+            size > 0 && size.is_multiple_of(2) && size <= stream.len() - offset - 24,
             "Sparse stream inventory malformed"
         );
         let units: Vec<u16> = stream[offset + 24..offset + 24 + size]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect();
         let name = String::from_utf16(&units)?;
@@ -269,11 +274,11 @@ fn ranges(h: HANDLE, length: i64, max: u64) -> Result<Vec<Value>> {
             0
         };
         ensure!(
-            (success != 0 || error == 234) && returned <= 65536 && returned % 16 == 0,
+            (success != 0 || error == 234) && returned <= 65536 && returned.is_multiple_of(16),
             "Sparse allocated range query failed or incomplete (Win32 {error})"
         );
         let mut previous = cursor;
-        for chunk in output[..returned as usize / 8].chunks_exact(2) {
+        for chunk in output[..returned as usize / 8].as_chunks::<2>().0 {
             let start = chunk[0];
             let count = chunk[1];
             ensure!(

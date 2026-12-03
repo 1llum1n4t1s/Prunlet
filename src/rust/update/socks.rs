@@ -128,10 +128,10 @@ pub(super) fn get_once_at(
         builder.min_protocol_version(Some(native_tls::Protocol::Tlsv12));
         // OS trust、SNI と hostname 検証を維持し、HTTP/2 ALPN は広告しない。
         let connector = tokio_native_tls::TlsConnector::from(builder.build()?);
-        Ok(connector
+        connector
             .connect(host(target)?, stream)
             .await
-            .context("SOCKS target TLS failed")?)
+            .context("SOCKS target TLS failed")
     })?;
     request(session, stream, target, deadline)
 }
@@ -399,15 +399,15 @@ mod tests {
         let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
         let (mut first, mut second) = (None, None);
         std::future::poll_fn(|cx| {
-            if first.is_none() {
-                if let std::task::Poll::Ready(value) = a.as_mut().poll(cx) {
-                    first = Some(value);
-                }
+            if first.is_none()
+                && let std::task::Poll::Ready(value) = a.as_mut().poll(cx)
+            {
+                first = Some(value);
             }
-            if second.is_none() {
-                if let std::task::Poll::Ready(value) = b.as_mut().poll(cx) {
-                    second = Some(value);
-                }
+            if second.is_none()
+                && let std::task::Poll::Ready(value) = b.as_mut().poll(cx)
+            {
+                second = Some(value);
             }
             if first.is_some() && second.is_some() {
                 std::task::Poll::Ready((first.take().unwrap(), second.take().unwrap()))

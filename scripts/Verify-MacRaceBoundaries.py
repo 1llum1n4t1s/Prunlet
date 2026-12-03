@@ -47,7 +47,6 @@ def main():
     if any(parent.is_symlink() for parent in root.parents):
         raise RuntimeError("Output ancestors must not be links")
     root.mkdir(mode=0o700)
-    os.environ["PRUNLET_MACOS_QUEUE_TEST_ROOT"] = str(root / "ipc")
     assert root.stat().st_uid == os.geteuid() and stat.S_IMODE(root.stat().st_mode) == 0o700
     metadata = root / "metadata"
     metadata.mkdir(mode=0o700)
@@ -130,35 +129,6 @@ def main():
         assert identity(victim) == victim_identity and victim.read_bytes() == b"alternate directory must survive"
         cases.append({"name": "resolved ancestor replaced with symlink preserves both directories", "passed": True, "result": final})
 
-        target = regular(root / "queued-original", b"registered original")
-        original_identity = identity(target)
-        parked = root / "queued-parked"
-        queue_control = root / "queue-race-control"
-        env = environment("queue-before-sync", queue_control)
-        code, queued = invoke("delete-queue", "--", str(target), env=env)
-        assert code == 0, queued
-        job = queued["jobId"]
-        ready = wait_ready(queue_control)
-        assert ready["details"]["jobId"] == job
-        assert identity(target) == original_identity
-        track(target)
-        os.rename(target, parked)
-        regular(target, b"replacement must survive")
-        replacement_identity = identity(target)
-        release(queue_control)
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            code, final = invoke("delete-queue-status", job)
-            if final["status"] not in ("pending", "running"):
-                break
-            time.sleep(0.05)
-        assert code == 1 and final["status"] == "failed", final
-        assert identity(parked) == original_identity and parked.read_bytes() == b"registered original"
-        assert identity(target) == replacement_identity and target.read_bytes() == b"replacement must survive"
-        for entry in (Path.home() / ".Trash").iterdir():
-            assert identity(entry) not in (original_identity, replacement_identity)
-        cases.append({"name": "queue handoff replacement preserves original and replacement", "passed": True, "jobId": job, "result": final})
-
         first = regular(root / "trash-first", b"first native item")
         following = regular(root / "trash-following", b"following item must survive")
         first_identity = identity(first)
@@ -192,9 +162,6 @@ def main():
         os.rename(moved_original, first)
         assert identity(first) == first_identity and identity(substitute) == substitute_identity
         cases.append({"name": "native Trash result replacement is ambiguous and stops following target", "passed": True, "result": final})
-        _, result = invoke("delete-queue-status", job)
-        assert result["status"] == "failed" and result["serverPid"] == int(job.split('.')[-1])
-        os.kill(result["serverPid"], signal.SIGKILL)
         complete = True
     finally:
         report = {"passed": len(cases), "failed": 0 if complete else 1, "cases": cases, "fixtureDirectory": str(root), "trackedFixtures":tracked,"retainedForReview": True}

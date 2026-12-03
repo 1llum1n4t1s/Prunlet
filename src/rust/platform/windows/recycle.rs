@@ -185,7 +185,12 @@ impl ImmediateDeleteSetting {
             else {
                 return Ok(None);
             };
-            if kind != REG_DWORD || data != 1u32.to_le_bytes() {
+            let observation = crate::files::decide::ImmediateObservation {
+                volume_guid_form: true,
+                no_recycle_files_policy: false,
+                nuke_on_delete: Some((kind, data.to_vec())),
+            };
+            if !crate::files::decide::accepts_immediate_delete(&observation) {
                 return Ok(None);
             }
             Ok(Some(Self {
@@ -280,31 +285,16 @@ struct State {
     /// FileFailure通知の照合では、この受理済み文字列との完全一致だけを追加で認める。
     accepted: Option<PathBuf>,
 }
-/// FileFailure通知の項目が、投入した固定元そのものかを判定する純関数。
-///
-/// - 物理パスは正規完全名`expected`か、`before`が受理した別名`accepted`との完全一致だけを認める。
-///   IDや大小文字無視で照合を緩めない（Sink内でファイルを開いて解決し直すこともしない）。
-/// - `name`が通知された場合は、通知された物理パスの葉名との完全一致を従来どおり要求する。
-///   別名と長い名前のように表記が食い違う場合は不一致とし、保守的に結果不明へ倒す。
-fn failure_item_matches(
-    actual: &Path,
-    name: Option<&str>,
-    expected: &Path,
-    accepted: Option<&Path>,
-) -> bool {
-    if actual != expected && accepted != Some(actual) {
-        return false;
-    }
-    match name {
-        Some(name) => actual.file_name().and_then(|x| x.to_str()) == Some(name),
-        None => true,
-    }
-}
+// FileFailure通知の照合（`failure_item_matches`）と永久削除へ進む条件は`decide`の純粋関数に任せる。
+use crate::files::decide::failure_item_matches;
 fn permits_permanent_failure(state: &State, code: i32, created: bool) -> bool {
-    !created
-        && !state.uncertain
-        && state.failure.is_none_or(|failure| failure == code)
-        && matches!(code, BIG | UNAVAILABLE)
+    crate::files::decide::permits_permanent_failure(
+        state.uncertain,
+        state.failure,
+        code,
+        created,
+        &[BIG, UNAVAILABLE],
+    )
 }
 #[repr(C)]
 struct Sink {
@@ -369,10 +359,11 @@ unsafe extern "system" fn sink_progress(
     _td: i32,
 ) -> i32 {
     unsafe {
-        if !(*this).allow_progress && (b != 0 || f != 0 || d != 0) {
-            if let Ok(mut state) = (*this).state.lock() {
-                state.uncertain = true;
-            }
+        if !(*this).allow_progress
+            && (b != 0 || f != 0 || d != 0)
+            && let Ok(mut state) = (*this).state.lock()
+        {
+            state.uncertain = true;
         }
     }
     0
@@ -560,8 +551,12 @@ where
   eprintln!("Native Shell RecycleItem: HRESULT=0x{:08X}, created={}, immediateSetting={:?}",code as u32,!created.is_null(),immediate);
   let created=if created.is_null(){None}else{Some(Com(created))};
   let state=state.lock().map_err(|_|anyhow::anyhow!("Shell observation state is unavailable"))?;
-  if permits_permanent_failure(&state,code,created.is_some()){if code==BIG{return Ok(RecycleOutcome::PermanentAllowed(None));}if code==UNAVAILABLE{if let Some(setting)=immediate{setting.revalidate(&source)?;return Ok(RecycleOutcome::PermanentAllowed(Some(setting)));}}}
-  if code!=0&&code!=0x00270008{ok(code,"Windows did not confirm recycling")?;}if state.had_failure{bail!("Windows reported failure during recycling; completion is unknown");}
+  if permits_permanent_failure(&state,code,created.is_some()){
+    if code==BIG{return Ok(RecycleOutcome::PermanentAllowed(None));}
+    if code==UNAVAILABLE&&let Some(setting)=immediate{setting.revalidate(&source)?;return Ok(RecycleOutcome::PermanentAllowed(Some(setting)));}
+  }
+  if code!=0&&code!=0x00270008{ok(code,"Windows did not confirm recycling")?;}
+  if state.had_failure{bail!("Windows reported failure during recycling; completion is unknown");}
   let created=created.ok_or_else(||anyhow::anyhow!("Windows returned no recycled item; completion is unknown"))?;verify(&physical(created.0)?)?;Ok(RecycleOutcome::Recycled)
  })?.join().map_err(|_|anyhow::anyhow!("Shell STA terminated unexpectedly; inspect source and Recycle Bin before further action"))?
     })

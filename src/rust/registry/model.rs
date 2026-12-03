@@ -342,7 +342,7 @@ pub fn validate_security(bytes: &[u8]) -> Result<()> {
             continue;
         }
         ensure!(
-            offset >= 20 && offset % 4 == 0 && offset + 8 <= bytes.len(),
+            offset >= 20 && offset.is_multiple_of(4) && offset + 8 <= bytes.len(),
             "Invalid security descriptor offset."
         );
         if index < 12 {
@@ -365,7 +365,7 @@ pub fn validate_security(bytes: &[u8]) -> Result<()> {
                 let length =
                     u16::from_le_bytes([bytes[position + 2], bytes[position + 3]]) as usize;
                 ensure!(
-                    length >= 4 && length % 4 == 0 && position + length <= offset + size,
+                    length >= 4 && length.is_multiple_of(4) && position + length <= offset + size,
                     "Invalid registry ACE."
                 );
                 position += length;

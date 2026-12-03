@@ -73,58 +73,23 @@ fn command(params: &Value) -> std::result::Result<(&'static str, Value), (i32, S
     }
     let cmd = match name {
         "delete_files" => {
-            #[cfg(target_os = "linux")]
+            // 待機キューは廃止した。action・jobIdは未知のpropertyとして拒否する。
             extra(&args, &["paths", "dryRun", "recursive"])?;
-            let action = args
-                .get("action")
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| invalid("Action must be a string."))
-                })
-                .transpose()?;
-            if matches!(action, Some("status" | "cancel")) {
-                extra(&args, &["action", "jobId"])?;
-                string(&args, "jobId")?;
-                if action == Some("status") {
-                    "delete-queue-status"
-                } else {
-                    "delete-queue-cancel"
-                }
-            } else {
-                if action.is_some() && action != Some("enqueue") {
-                    return Err(invalid(
-                        "Action must be enqueue, status or cancel when specified.",
-                    ));
-                }
-                extra(
-                    &args,
-                    if action.is_some() {
-                        &["action", "paths", "recursive"]
-                    } else {
-                        &["paths", "dryRun", "recursive"]
-                    },
-                )?;
-                let paths = args
-                    .get("paths")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| invalid("Paths must contain 1 to 256 strings."))?;
-                if paths.len() > crate::files::MCP_PATH_LIMIT && paths.iter().all(|v| v.is_string())
-                {
-                    return Err(invalid(crate::files::mcp_count_error()));
-                }
-                if paths.is_empty()
-                    || paths.len() > crate::files::MCP_PATH_LIMIT
-                    || paths.iter().any(|v| !v.is_string())
-                {
-                    return Err(invalid("Paths must contain 1 to 256 strings."));
-                }
-                booleans(&args, &["dryRun", "recursive"])?;
-                if action.is_some() {
-                    "delete-queue"
-                } else {
-                    "delete"
-                }
+            let paths = args
+                .get("paths")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid("Paths must contain 1 to 256 strings."))?;
+            if paths.len() > crate::files::MCP_PATH_LIMIT && paths.iter().all(|v| v.is_string()) {
+                return Err(invalid(crate::files::mcp_count_error()));
             }
+            if paths.is_empty()
+                || paths.len() > crate::files::MCP_PATH_LIMIT
+                || paths.iter().any(|v| !v.is_string())
+            {
+                return Err(invalid("Paths must contain 1 to 256 strings."));
+            }
+            booleans(&args, &["dryRun", "recursive"])?;
+            "delete"
         }
         "delete_registry" => {
             extra(
@@ -247,27 +212,12 @@ mod result_tests {
     }
 
     #[test]
-    fn path_count_limit_is_256_for_sync_and_enqueue() {
+    fn path_count_limit_is_256() {
         assert!(command(&delete_params(256, json!({}))).is_ok());
         let error = command(&delete_params(257, json!({}))).unwrap_err();
         assert_eq!(error.0, -32602);
         assert_eq!(error.1, crate::files::mcp_count_error());
         assert!(error.1.contains("batches of at most 256 paths"));
-        // Linuxはenqueue（action）を受け付けない。それ以外のOSは同期と同じ上限を適用する。
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert!(command(&delete_params(256, json!({"action":"enqueue"}))).is_ok());
-            let error = command(&delete_params(257, json!({"action":"enqueue"}))).unwrap_err();
-            assert_eq!(error.0, -32602);
-            assert_eq!(error.1, crate::files::mcp_count_error());
-        }
-        #[cfg(target_os = "linux")]
-        assert_eq!(
-            command(&delete_params(1, json!({"action":"enqueue"})))
-                .unwrap_err()
-                .1,
-            "Unexpected argument property."
-        );
         let mut params = delete_params(257, json!({}));
         params["arguments"]["paths"][0] = json!(1);
         assert_eq!(
@@ -276,6 +226,18 @@ mod result_tests {
         );
         let empty = command(&delete_params(0, json!({}))).unwrap_err();
         assert_eq!(empty.1, "Paths must contain 1 to 256 strings.");
+    }
+
+    #[test]
+    fn removed_queue_properties_are_rejected() {
+        for extra in [
+            json!({"action":"enqueue"}),
+            json!({"action":"status","jobId":"x"}),
+            json!({"jobId":"x"}),
+        ] {
+            let error = command(&delete_params(1, extra)).unwrap_err();
+            assert_eq!(error.0, -32602);
+        }
     }
 
     #[test]
@@ -499,9 +461,9 @@ fn serve(
     result.and(deferred.map_or(Ok(()), Err))
 }
 #[cfg(windows)]
-const INSTRUCTIONS: &str = r#"Use delete_files for authorized absolute Windows files and empty directories without a target directory allowlist. Set recursive=true for directory contents. Files and directories normally go to the Windows Recycle Bin without Prunlet operation records. An ordinary file with a Windows reserved final name is permanently deleted after identity checks without using the bin; dry-run reports would_permanently_delete. Reserved-name directories and links are rejected. If Windows reports that an item is too large for the bin and its original identity is confirmed, Prunlet attempts to permanently delete its original name. Only confirmed removal returns permanently_deleted; an uncertain attempt returns ambiguous. A permanently deleted name cannot be restored from the bin. On a volume whose confirmed immediate-delete setting means the bin is unavailable, an item may also be permanently deleted after the same identity checks; its status is permanently_deleted, never recycled. Other recycling failures do not trigger permanent deletion. Dry-run cannot predict an ordinary item's bin-size outcome. File results have no operationId. For ambiguous results, do not resend deletion; inspect the source and Windows Recycle Bin. Windows controls bin retention and users may empty it. Metadata and legacy volume recovery directories and their ancestors remain protected. Links are handled without following their targets. Hard links share content with surviving aliases. Prunlet retention and capacity settings default to 7 days and 1 GiB for registry snapshots only, never for the Windows bin. list_operations lists registry recovery only. Use delete_registry for explicitly authorized local keys/values with required view 32 or 64, and restore_registry for their operationId. Empty valueName selects the default value; omitted valueName selects the key. Full key ACL snapshots require SeSecurityPrivilege; no automatic elevation or nontransactional fallback. Existing host approvals and policies still apply. Each call accepts 1 to 256 paths; a call with more is rejected before any change, so split larger lists into calls of at most 256 paths. Splitting applies only to calls rejected by this limit; do not automatically resend failed or ambiguous items."#;
+const INSTRUCTIONS: &str = r#"Use delete_files for authorized absolute Windows files and empty directories without a target directory allowlist. Set recursive=true for directory contents. Files and directories normally go to the Windows Recycle Bin without Prunlet operation records. An ordinary file with a Windows reserved final name is permanently deleted after identity checks without using the bin; dry-run reports would_permanently_delete. Reserved-name directories and links are rejected. If Windows reports that an item is too large for the bin and its original identity is confirmed, Prunlet attempts to permanently delete its original name. Only confirmed removal returns permanently_deleted; an uncertain attempt returns ambiguous. A permanently deleted name cannot be restored from the bin. On a volume whose confirmed immediate-delete setting means the bin is unavailable, an item may also be permanently deleted after the same identity checks; its status is permanently_deleted, never recycled. Other recycling failures do not trigger permanent deletion. Dry-run cannot predict an ordinary item's bin-size outcome. File results have no operationId. For ambiguous results, do not resend deletion; inspect the source and Windows Recycle Bin. Windows controls bin retention and users may empty it. Metadata and legacy volume recovery directories and their ancestors remain protected. Links are handled without following their targets. A hard link is deleted by name only; its content remains while other names exist. Prunlet retention and capacity settings default to 7 days and 1 GiB for registry snapshots only, never for the Windows bin. list_operations lists registry recovery only. Use delete_registry for explicitly authorized local keys/values with required view 32 or 64, and restore_registry for their operationId. Empty valueName selects the default value; omitted valueName selects the key. Full key ACL snapshots require SeSecurityPrivilege; no automatic elevation or nontransactional fallback. Existing host approvals and policies still apply. Each call accepts 1 to 256 paths; a call with more is rejected before any change, so split larger lists into calls of at most 256 paths. Splitting applies only to calls rejected by this limit; do not automatically resend failed or ambiguous items."#;
 #[cfg(target_os = "macos")]
-const INSTRUCTIONS: &str = "Use delete_files for authorized absolute macOS paths. Set recursive=true for directory contents. Files move to the macOS Trash without operation records. Links are handled without following their targets. Inspect the source and Trash after ambiguous results. The queue waits for cooperative flock locks. Each call accepts 1 to 256 paths; a call with more is rejected before any change, so split larger lists into calls of at most 256 paths. Splitting applies only to calls rejected by this limit; do not automatically resend failed or ambiguous items.";
+const INSTRUCTIONS: &str = "Use delete_files for authorized absolute macOS paths. Set recursive=true for directory contents. Files move to the macOS Trash without operation records. Links are handled without following their targets. Inspect the source and Trash after ambiguous results. Each call accepts 1 to 256 paths; a call with more is rejected before any change, so split larger lists into calls of at most 256 paths. Splitting applies only to calls rejected by this limit; do not automatically resend failed or ambiguous items.";
 #[cfg(target_os = "linux")]
 const INSTRUCTIONS: &str = "Use delete_files for authorized absolute Linux paths. Set recursive=true for directory contents. Items move to the freedesktop home Trash on the same mount. Links are handled without following their targets. Inspect the source and Trash after ambiguous results. Each call accepts 1 to 256 paths; a call with more is rejected before any change, so split larger lists into calls of at most 256 paths. Splitting applies only to calls rejected by this limit; do not automatically resend failed or ambiguous items.";
 /// OS別の絞り込み後のtool一覧。初回だけ解析し、以降は不変値を複製して返す。
@@ -521,18 +483,6 @@ fn build_tools() -> Value {
             .find(|tool| tool["name"] == "delete_files")
             .expect("embedded file tool");
         file_tool["description"] = json!(INSTRUCTIONS);
-        #[cfg(target_os = "linux")]
-        {
-            let schema = &mut file_tool["inputSchema"];
-            let properties = schema["properties"]
-                .as_object_mut()
-                .expect("file tool properties");
-            properties.remove("action");
-            properties.remove("jobId");
-            let schema = schema.as_object_mut().expect("file tool schema");
-            schema.remove("oneOf");
-            schema.insert("required".into(), json!(["paths"]));
-        }
         json!([file_tool])
     }
 }
@@ -569,13 +519,12 @@ fn duplicate_access_mode(text: &str) -> bool {
                 if bytes.get(next) == Some(&b':')
                     && serde_json::from_str::<String>(&text[start..end])
                         .is_ok_and(|key| key == "accessMode")
+                    && let Some(seen) = stack.last_mut()
                 {
-                    if let Some(seen) = stack.last_mut() {
-                        if *seen {
-                            return true;
-                        }
-                        *seen = true;
+                    if *seen {
+                        return true;
                     }
+                    *seen = true;
                 }
             }
             _ => {}

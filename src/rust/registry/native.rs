@@ -177,6 +177,8 @@ impl Drop for Transaction {
     }
 }
 
+// Arc<Key>はスレッドへ渡さず、トランザクション内の共有所有だけに使う。Rcへ替えると呼び出し側の型が広く変わるため抑止する。
+#[allow(clippy::arc_with_non_send_sync)]
 fn open(
     tx: Option<&Transaction>,
     parent: Option<&Key>,
@@ -278,7 +280,7 @@ fn view(target: &Target) -> u32 {
     if target.view == "32" { 0x200 } else { 0x100 }
 }
 fn traverse(
-    mut tx: Option<&mut Transaction>,
+    tx: Option<&mut Transaction>,
     target: &Target,
     parent: bool,
     extra: u32,
@@ -346,8 +348,7 @@ fn traverse(
             Err(e) if missing(&e) => None,
             Err(e) => return Err(e),
         };
-        let next = if alias && link.is_some() {
-            let value = link.unwrap();
+        let next = if let Some(value) = link.filter(|_| alias) {
             let destination = format!("\\Registry\\User\\{sid}_Classes");
             let expected: Vec<u8> = destination
                 .encode_utf16()
@@ -419,7 +420,7 @@ fn traverse(
         all.push(next.clone());
         current = next;
     }
-    if let Some(tx) = tx.as_deref_mut() {
+    if let Some(tx) = tx {
         for (key, value) in pending {
             guard_alias(tx, target, key, &value, stage_alias)?;
         }
@@ -666,6 +667,8 @@ mod verification {
             },
             "Cannot create owned volatile registry probe",
         )?;
+        // Arc<Key>はスレッドへ渡さない。Rcへ替えると周辺の型が広く変わるため抑止する。
+        #[allow(clippy::arc_with_non_send_sync)]
         let key = Arc::new(Key(raw));
         ensure!(
             disposition == 1,
@@ -1216,12 +1219,14 @@ fn key_name(key: &Key) -> Result<String> {
     )?;
     let length = u32::from_le_bytes(data[..4].try_into()?) as usize;
     ensure!(
-        length >= 2 && length <= data.len() - 4 && length % 2 == 0,
+        length >= 2 && length <= data.len() - 4 && length.is_multiple_of(2),
         "Invalid native registry key name."
     );
     text(
         &data[4..4 + length]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
             .collect::<Vec<_>>(),
     )
@@ -1517,6 +1522,8 @@ pub fn delete_snapshot(
     }
     let mut originals = vec![];
     let root_name = key_name(&root)?;
+    // 走査の状態を引数で受ける内部関数。構造体化は呼び出し側を広く変えるため抑止する。
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         tx: &mut Transaction,
         target: &Target,
@@ -1691,6 +1698,8 @@ pub fn restore(tx: &mut Transaction, target: &Target, snapshot: &Snapshot) -> Re
             },
             "Cannot create restored registry key with original security",
         )?;
+        // Arc<Key>はスレッドへ渡さない。Rcへ替えると周辺の型が広く変わるため抑止する。
+        #[allow(clippy::arc_with_non_send_sync)]
         let key = Arc::new(Key(key));
         ensure!(
             disposition == 1,
@@ -1763,12 +1772,14 @@ pub fn read_snapshot(
         let name = value_names(&root)?
             .into_iter()
             .find(|n| ordinal_eq(n, requested))
-            .ok_or_else(|| WinError(2, "Registry value is absent"))?;
+            .ok_or(WinError(2, "Registry value is absent"))?;
         snapshot.value_name = Some(name.clone());
         snapshot.value = Some(read_value(&root, &name)?);
         snapshot.context_security = Some(security(&root, false)?);
         return Ok(snapshot);
     }
+    // 走査の状態を引数で受ける内部関数。構造体化は呼び出し側を広く変えるため抑止する。
+    #[allow(clippy::too_many_arguments)]
     fn capture(
         tx: Option<&Transaction>,
         target: &Target,

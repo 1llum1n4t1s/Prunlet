@@ -4,6 +4,7 @@ mod invariant_case_table;
 pub mod path;
 pub mod process;
 pub mod recycle;
+pub mod relative;
 pub mod security;
 
 use anyhow::{Context, Result, bail};
@@ -54,6 +55,9 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 impl OwnedHandle {
     /// 呼出側は、有効な所有済みHANDLEだけを渡す。
+    ///
+    /// # Safety
+    /// `raw`は有効で、他に所有者のいないHANDLEであること。以後このハンドルの閉鎖は`OwnedHandle`が行う。
     pub unsafe fn from_raw(raw: HANDLE) -> Result<Self> {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error().into());
@@ -89,8 +93,14 @@ pub(crate) mod handle_count {
     thread_local! {
         static LIVE: Cell<usize> = const { Cell::new(0) };
         static PEAK: Cell<usize> = const { Cell::new(0) };
+        static TOTAL: Cell<usize> = const { Cell::new(0) };
+    }
+    /// これまでに開いた`OwnedHandle`の累計（open回数のO(N)確認用）。
+    pub(crate) fn total_opened() -> usize {
+        TOTAL.with(Cell::get)
     }
     pub(super) fn opened() {
+        TOTAL.with(|x| x.set(x.get() + 1));
         let live = LIVE.with(|x| {
             x.set(x.get() + 1);
             x.get()
@@ -336,7 +346,7 @@ fn scan_directory_names(handle: HANDLE, mut visit: impl FnMut(String)) -> Result
                 let next = u32::from_le_bytes(buffer[offset..offset + 4].try_into()?) as usize;
                 let length =
                     u32::from_le_bytes(buffer[offset + 60..offset + 64].try_into()?) as usize;
-                if length == 0 || length % 2 != 0 || length > buffer.len() - offset - 68 {
+                if length == 0 || !length.is_multiple_of(2) || length > buffer.len() - offset - 68 {
                     bail!("Invalid fixed-directory name length");
                 }
                 let name = utf16le_to_string(&buffer[offset + 68..offset + 68 + length])?;
@@ -349,7 +359,7 @@ fn scan_directory_names(handle: HANDLE, mut visit: impl FnMut(String)) -> Result
                 if next == 0 {
                     break;
                 }
-                if next < 68 + length || next % 8 != 0 || next > buffer.len() - offset {
+                if next < 68 + length || !next.is_multiple_of(8) || next > buffer.len() - offset {
                     bail!("Invalid fixed-directory record");
                 }
                 offset += next;
@@ -361,7 +371,9 @@ fn scan_directory_names(handle: HANDLE, mut visit: impl FnMut(String)) -> Result
 fn utf16le_to_string(bytes: &[u8]) -> Result<String, std::string::FromUtf16Error> {
     String::from_utf16(
         &bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|x| u16::from_le_bytes([x[0], x[1]]))
             .collect::<Vec<_>>(),
     )
@@ -432,7 +444,7 @@ pub fn directory_entries(handle: HANDLE) -> Result<Vec<DirectoryEntry>> {
             let i64at = |i| i64::from_le_bytes(b[i..i + 8].try_into().unwrap());
             let next = u32at(0) as usize;
             let n = u32at(60) as usize;
-            if n == 0 || n % 2 != 0 || n > b.len() - 88 {
+            if n == 0 || !n.is_multiple_of(2) || n > b.len() - 88 {
                 bail!("Invalid directory identity name");
             }
             let name = utf16le_to_string(&b[88..88 + n])?;
@@ -457,7 +469,7 @@ pub fn directory_entries(handle: HANDLE) -> Result<Vec<DirectoryEntry>> {
             if next == 0 {
                 break;
             }
-            if next < 88 + n || next % 8 != 0 || next > b.len() {
+            if next < 88 + n || !next.is_multiple_of(8) || next > b.len() {
                 bail!("Invalid directory identity record");
             }
             offset += next;
@@ -696,7 +708,7 @@ pub fn named_streams(handle: HANDLE) -> Result<Vec<NamedStream>> {
             let next = u32::from_le_bytes(buffer[offset..offset + 4].try_into()?) as usize;
             let length = u32::from_le_bytes(buffer[offset + 4..offset + 8].try_into()?) as usize;
             let bytes = i64::from_le_bytes(buffer[offset + 8..offset + 16].try_into()?);
-            if length % 2 != 0 || length > size - offset - 24 || bytes < 0 {
+            if !length.is_multiple_of(2) || length > size - offset - 24 || bytes < 0 {
                 bail!("Invalid stream information record");
             }
             let name = utf16le_to_string(&buffer[offset + 24..offset + 24 + length])?;
@@ -734,29 +746,6 @@ pub fn validate_stream_name(name: &str) -> Result<()> {
         bail!("Invalid named stream name");
     }
     Ok(())
-}
-pub fn open_hardlink_stream_guard(path: &Path, name: &str, execute: bool) -> Result<OwnedHandle> {
-    validate_stream_name(name)?;
-    let path = path::fixed_absolute(path)?;
-    let name = wide(OsStr::new(&format!(
-        "\\\\?\\{}:{name}:$DATA",
-        path.display()
-    )))?;
-    unsafe {
-        OwnedHandle::from_raw(CreateFileW(
-            name.as_ptr(),
-            if execute {
-                FILE_READ_ATTRIBUTES | FILE_EXECUTE
-            } else {
-                FILE_READ_ATTRIBUTES | FILE_READ_DATA
-            },
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        ))
-    }
 }
 pub struct NamedMutex {
     handle: OwnedHandle,

@@ -322,11 +322,13 @@ fn key_name(handle: Handle) -> Result<Value> {
             win32(RtlNtStatusToDosError(status) as i32, "NtQueryKey")?;
         }
         let length = u32::from_ne_bytes(buffer[..4].try_into()?) as usize;
-        if length % 2 != 0 || length > buffer.len() - 4 {
+        if !length.is_multiple_of(2) || length > buffer.len() - 4 {
             bail!("Invalid native key name");
         }
         let chars: Vec<u16> = buffer[4..4 + length]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_ne_bytes([c[0], c[1]]))
             .collect();
         Ok(json!(String::from_utf16(&chars)?))

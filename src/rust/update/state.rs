@@ -458,8 +458,10 @@ mod tests {
             )
             .is_err()
         );
-        let mut state = UpdateState::default();
-        state.migration_complete = true;
+        let mut state = UpdateState {
+            migration_complete: true,
+            ..Default::default()
+        };
         assert!(state.validate().is_err());
         state.migration_file_complete = Some(false);
         assert!(state.validate().is_ok());

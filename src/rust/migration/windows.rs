@@ -254,7 +254,7 @@ fn delete_gate_handle<H>(
     verify_gate(path, raw)?;
     // POSIX削除を先に試し、外部の共有handleが残っていても名前をすぐ解放する（非対応FSだけ従来設定）。
     // 従来設定のままだと名前がdelete-pendingで残り、直後の名前確認がアクセス拒否になる。
-    security::delete_permanent_fixed(raw, false, false)?;
+    security::delete_permanent_fixed(raw, false)?;
     drop(handle);
     ensure!(
         inspect(path)?.is_none(),
@@ -491,13 +491,11 @@ pub fn migrate(
             break;
         }
     }
-    if !uncertain {
-        if let Some(lease) = gate_lease.take() {
-            let raw = lease.raw();
-            if let Err(error) = delete_gate_handle(&gate, lease, raw) {
-                result.complete = false;
-                result.warnings.push(format!("Legacy discard succeeded but its uncertainty gate removal could not be confirmed: {error}"));
-            }
+    if !uncertain && let Some(lease) = gate_lease.take() {
+        let raw = lease.raw();
+        if let Err(error) = delete_gate_handle(&gate, lease, raw) {
+            result.complete = false;
+            result.warnings.push(format!("Legacy discard succeeded but its uncertainty gate removal could not be confirmed: {error}"));
         }
     }
     Ok(())
@@ -620,7 +618,10 @@ mod tests {
         let metadata = directory.join("metadata");
         // 従来の規則だけが拒否する名前にするため、候補とその親は検証を通る非公開の作りにする。
         drop(security::create_private_directory(&metadata).unwrap());
-        for name in [".legacy-file-migration-dot.", ".legacy-file-migration-space "] {
+        for name in [
+            ".legacy-file-migration-dot.",
+            ".legacy-file-migration-space ",
+        ] {
             let plain = metadata.join("plain-candidate");
             drop(security::create_private_file(&plain).unwrap());
             // `\\?\`形で改名し、Win32の名前変換を通さず末尾の`.`・空白を残す（ACLは改名で保たれる）。

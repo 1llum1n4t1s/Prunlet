@@ -167,7 +167,10 @@ fn validate_id(s: &str) -> Result<()> {
     Ok(())
 }
 fn owned(path: &Path, scope: &Path) -> Result<()> {
-    ensure!(is_strict_child(path, scope), "Fixture path escaped its owned scope");
+    ensure!(
+        is_strict_child(path, scope),
+        "Fixture path escaped its owned scope"
+    );
     Ok(())
 }
 fn pin_parents(p: &Path) -> Result<Vec<Handle>> {
@@ -374,7 +377,7 @@ fn save_pidl(p: *mut c_void) -> Result<String> {
 fn load_pidl(text: &str) -> Result<Pidl> {
     unsafe {
         ensure!(
-            !text.is_empty() && text.len() <= ((LIMIT + 2) / 3) * 4,
+            !text.is_empty() && text.len() <= LIMIT.div_ceil(3) * 4,
             "Invalid PIDL length"
         );
         let b = STANDARD.decode(text)?;

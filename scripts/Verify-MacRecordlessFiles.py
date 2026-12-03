@@ -50,7 +50,7 @@ def main():
         command_record(argv,kwargs,'process')
         return original_popen(argv, *args, **kwargs)
     subprocess.run, subprocess.Popen = audited_run, audited_popen
-    race_literal_present = b'PRUNLET_MACOS_QUEUE_TEST_ROOT' in options.executable.read_bytes()
+    race_literal_present = b'PRUNLET_MACOS_RACE_POINT' in options.executable.read_bytes()
     assert race_literal_present == options.race_tests, 'artifact cfg does not match requested validation mode'
     if sys.platform != 'darwin':
         raise RuntimeError('This verification requires native macOS')
@@ -61,8 +61,6 @@ def main():
         if parent.is_symlink():
             raise RuntimeError('Output ancestors must not be symbolic links')
     root.mkdir(mode=0o700)
-    if options.race_tests:
-        os.environ['PRUNLET_MACOS_QUEUE_TEST_ROOT'] = str(root / 'ipc')
     if root.stat().st_uid != os.geteuid() or stat.S_IMODE(root.stat().st_mode) != 0o700:
         raise RuntimeError('Output root must be owned and private')
     config = root / 'config.json'
@@ -75,7 +73,6 @@ def main():
     trash_fixtures = []
     completed = False
     observed_exits = []
-    owned_jobs = []
 
     def has_failure(value):
         if isinstance(value, dict):
@@ -85,7 +82,7 @@ def main():
         return False
 
     def invoke(command, args, use_config=None):
-        if command in ('delete', 'delete-queue') and not args.get('dryRun'):
+        if command == 'delete' and not args.get('dryRun'):
             for name in args['paths']:
                 try:
                     target = Path(name)
@@ -94,23 +91,19 @@ def main():
                 except FileNotFoundError:
                     pass
         prefix = [str(options.executable), '--config', str(use_config or config), command]
-        if command == 'delete' or command == 'delete-queue':
-            paths_file = root / ('paths-' + str(len(results)) + '.json')
-            paths_file.write_text(json.dumps(args['paths']))
-            invocation = prefix[:]
-            if args.get('recursive'):
-                invocation.append('--recursive')
-            if args.get('dryRun'):
-                invocation.append('--dry-run')
-            invocation += ['--paths-file', str(paths_file)]
-        else:
-            invocation = prefix + [args['jobId']]
+        assert command == 'delete', command
+        paths_file = root / ('paths-' + str(len(results)) + '.json')
+        paths_file.write_text(json.dumps(args['paths']))
+        invocation = prefix[:]
+        if args.get('recursive'):
+            invocation.append('--recursive')
+        if args.get('dryRun'):
+            invocation.append('--dry-run')
+        invocation += ['--paths-file', str(paths_file)]
         process = subprocess.run(invocation, capture_output=True, text=True, timeout=30)
         if not process.stdout.strip():
             raise AssertionError((invocation, process.returncode, process.stderr))
         parsed = json.loads(process.stdout)
-        if command == 'delete-queue' and parsed.get('jobId') and (parsed.get('status') == 'pending'):
-            owned_jobs.append(parsed['jobId'])
         expected = 1 if has_failure(parsed) else 0
         assert process.returncode == expected, (command, process.returncode, expected, parsed, process.stderr)
         observed_exits.append({'command': command, 'exitCode': process.returncode})
@@ -307,7 +300,7 @@ def main():
             trash_fixtures.clear()
             assert len(list(directory.iterdir())) == 5000
             assert (directory / '4999').read_bytes() == b'large tree child'
-        check('synchronous native Trash accepts 5000 children without queue reservation limit', large_recursive)
+        check('synchronous native Trash accepts 5000 children', large_recursive)
 
         def concurrent_requests():
             target = create('concurrent')
@@ -327,120 +320,13 @@ def main():
             trash_fixtures.clear()
         check('concurrent CLI requests serialize the same object without duplicate deletion', concurrent_requests)
 
-        def wait_status(job, expected):
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                result = invoke('delete-queue-status', {'jobId': job})
-                if result['status'] == expected:
-                    return result
-                if result['status'] in ('failed', 'ambiguous', 'completed', 'cancelled'):
-                    raise AssertionError(result)
-                time.sleep(0.25)
-            raise AssertionError((job, expected, result))
-
-        def cancellation():
-            target = create('queue-cancel')
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queued = invoke('delete-queue', {'paths': [str(target)]})
-                wait_status(queued['jobId'], 'pending')
-                cancelled = invoke('delete-queue-cancel', {'jobId': queued['jobId']})
-                assert cancelled['status'] == 'cancelled'
-            assert target.exists()
-        check('advisory-lock pending queue cancellation', cancellation)
-
-        def queue_release():
-            target = create('queue-release')
-            target_id = (target.stat().st_dev, target.stat().st_ino)
-            track(target, target_id)
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queued = invoke('delete-queue', {'paths': [str(target)]})
-                wait_status(queued['jobId'], 'pending')
-                assert target.exists()
-            final = wait_status(queued['jobId'], 'completed')
-            assert status(final['result']) == 'recycled'
-            restore_fixture(target, target_id)
-            trash_fixtures.clear()
-        check('queue survives submitting process exit and trashes after advisory unlock', queue_release)
-
-        def changed_queued_object():
-            target = create('queue-change')
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queued = invoke('delete-queue', {'paths': [str(target)]})
-                wait_status(queued['jobId'], 'pending')
-                target.write_bytes(b'changed after enqueue')
-            wait_status(queued['jobId'], 'failed')
-            assert target.read_bytes() == b'changed after enqueue'
-        check('queued content change fails without automatic resend', changed_queued_object)
-
-        def changed_queued_tree():
-            directory = root / 'queue-tree'
-            directory.mkdir()
-            target = directory / 'held'
-            target.write_bytes(b'held')
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queued = invoke('delete-queue', {'paths': [str(directory)], 'recursive': True})
-                wait_status(queued['jobId'], 'pending')
-                (directory / 'added').write_bytes(b'not in original request')
-            wait_status(queued['jobId'], 'failed')
-            assert target.exists() and (directory / 'added').exists()
-        check('recursive queue rejects added child', changed_queued_tree)
-
-        def changed_parent():
-            directory = root / 'queue-parent'
-            directory.mkdir()
-            target = directory / 'held'
-            target.write_bytes(b'original')
-            moved = root / 'queue-parent-original'
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                queued = invoke('delete-queue', {'paths': [str(target)]})
-                wait_status(queued['jobId'], 'pending')
-                directory.rename(moved)
-                directory.mkdir()
-                target.write_bytes(b'replacement')
-            wait_status(queued['jobId'], 'failed')
-            assert target.read_bytes() == b'replacement'
-            assert (moved / 'held').read_bytes() == b'original'
-        check('queue detects replaced parent and name', changed_parent)
-
-        def queue_limits_and_retention():
-            target = create('queue-limit')
-            ids = []
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                for _ in range(3):
-                    queued = invoke('delete-queue', {'paths': [str(target)]})
-                    ids.append(queued['jobId'])
-                    assert invoke('delete-queue-cancel', {'jobId': ids[-1]})['status'] == 'cancelled'
-                try:
-                    result = invoke('delete-queue', {'paths': [str(target)]})
-                    assert 'limit (8)' in str(result), result
-                except AssertionError as error:
-                    assert 'limit (8)' in str(error), error
-                confirmed = invoke('delete-queue-status', {'jobId': ids[0]})
-                assert confirmed['serverPid'] == int(ids[0].split('.')[-1])
-                os.kill(confirmed['serverPid'], signal.SIGKILL)
-                assert invoke('delete-queue-status', {'jobId': ids[0]})['status'] == 'unavailable'
-                queued = invoke('delete-queue', {'paths': [str(target)]})
-                assert invoke('delete-queue-cancel', {'jobId': queued['jobId']})['status'] == 'cancelled'
-            assert target.exists()
-            for job in owned_jobs:
-                confirmed = invoke('delete-queue-status', {'jobId': job})
-                if confirmed.get('serverPid'):
-                    assert confirmed['status'] in ('cancelled', 'completed', 'failed'), confirmed
-                    os.kill(confirmed['serverPid'], signal.SIGKILL)
-        check('queue admission counts retained results and releases lost worker slots', queue_limits_and_retention)
-
-        def memory_only_control():
-            assert sorted((p.name for p in metadata.iterdir())) == ['maintenance.lock']
-            namespace = Path(os.environ['PRUNLET_MACOS_QUEUE_TEST_ROOT'])
-            assert not namespace.exists(), 'Mach queue must create no filesystem control namespace'
-        if options.race_tests:
-            check('queue paths identities and results are absent from disk control', memory_only_control)
+        def removed_queue_commands():
+            # 廃止したキュー系コマンドは明示エラーを返す（用法エラーと同じ終了コード1）。
+            for command in ('delete-queue', 'delete-queue-status', 'delete-queue-cancel'):
+                process = subprocess.run([str(options.executable), '--config', str(config), command, '--', str(root / 'removed-queue')], capture_output=True, text=True, timeout=30)
+                assert process.returncode == 1, (command, process.returncode, process.stdout, process.stderr)
+                assert 'delete-queue was removed' in process.stdout + process.stderr, (command, process.stdout, process.stderr)
+        check('removed queue commands return the explicit error', removed_queue_commands)
         mcp_metadata = root / 'mcp-metadata'
         mcp_metadata.mkdir(mode=0o700)
         mcp_config = root / 'mcp-config.json'
@@ -538,59 +424,7 @@ def main():
             assert not any((p.name != 'maintenance.lock' for p in mcp_metadata.iterdir()))
         check('real stdio MCP lists only the macOS file tool, uses native Trash and rejects registry', mcp_native_and_contract)
 
-        def mcp_eof_queue():
-            target = create('mcp-eof-queue')
-            identity = (target.stat().st_dev, target.stat().st_ino)
-            track(target, identity)
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                rpc = Rpc()
-                try:
-                    result = rpc.call({'paths': [str(target)], 'action': 'enqueue'})
-                    assert result['isError'] is False, result
-                    job = result['structuredContent']['jobId']
-                    owned_jobs.append(job)
-                    pending = rpc.call({'action': 'status', 'jobId': job})
-                    assert pending['structuredContent']['status'] == 'pending', pending
-                finally:
-                    rpc.close()
-                assert target.exists()
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                final = invoke('delete-queue-status', {'jobId': job}, use_config=mcp_config)
-                if final['status'] == 'completed':
-                    break
-                assert final['status'] in ('pending', 'running'), final
-                time.sleep(0.25)
-            assert final['status'] == 'completed', final
-            assert status(final['result']) == 'recycled'
-            restore_fixture(target, identity)
-            trash_fixtures.clear()
-        check('real MCP enqueue survives stdin EOF and removes only after advisory unlock', mcp_eof_queue)
-
-        def mcp_cancel():
-            target = create('mcp-cancel')
-            with target.open('rb') as held:
-                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                rpc = Rpc()
-                try:
-                    result = rpc.call({'paths': [str(target)], 'action': 'enqueue'})
-                    assert result['isError'] is False, result
-                    job = result['structuredContent']['jobId']
-                    owned_jobs.append(job)
-                    cancelled = rpc.call({'action': 'cancel', 'jobId': job})
-                    assert cancelled['structuredContent']['status'] == 'cancelled', cancelled
-                finally:
-                    rpc.close()
-            assert target.exists()
-        check('real MCP pending cancellation preserves fixture', mcp_cancel)
         check('protected configuration hardlink cannot bypass identity guard', config_alias)
-        for job in owned_jobs:
-            confirmed = invoke('delete-queue-status', {'jobId': job})
-            if confirmed.get('serverPid'):
-                assert confirmed['status'] in ('cancelled', 'completed', 'failed'), confirmed
-                assert confirmed['serverPid'] == int(job.split('.')[-1])
-                os.kill(confirmed['serverPid'], signal.SIGKILL)
         completed = True
     finally:
         report = {'passed': len(results), 'failed': 0 if completed else 1, 'cases': results, 'cliInvocationsWithValidatedExitCode': len(observed_exits), 'observedCliExits': sorted({(e['command'], e['exitCode']) for e in observed_exits}), 'fixtureDirectory': str(root), 'retainedForReview': True, 'pendingTrashFixtures': [{'path': str(p), 'dev': i[0], 'ino': i[1]} for p, i in trash_fixtures]}

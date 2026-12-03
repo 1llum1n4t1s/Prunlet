@@ -133,13 +133,30 @@ assert.deepEqual(await readFile(config), beforeConfig);
 assert.deepEqual(await readdir(metadata), []);
 cases.push("hook-refusal-and-configuration-preservation");
 
-// hook-posix.jsonの全ケースを実プロセスのhookへ流し、非Windowsの期待値（pass）を検証する。
-// Windows上のhookはshell不明時の解釈差で`windowsPass`を持つケースの結果が変わるため、このJSONの`pass`を
-// 非Windowsで確認する経路はここだけである。ケースの実行は文字列をhookへ渡すだけで、実行はしない。
-// exec_command（shell=sh）とBashの両方を検査し、拒否の応答は`reason`の検知理由を含むこと、
-// 通過の応答は空のJSONであること、ファイルfixtureが変更されないことまで確認する。
-const posixCases: { name: string; command: string; pass: boolean; reason?: string }[] = JSON.parse(
-  await readFile(join(import.meta.dir, "..", "src", "rust", "protocol", "tests", "hook-posix.json"), "utf8"));
+// フックの規則表（rules.json）のうち、Bashツール（shell指定なし）の行を実プロセスのhookへ流し、非Windowsの期待値を検証する。
+// 規則表の全行の単体テストは`cargo test --lib protocol::hook`（build.rsが行ごとの#[test]を生成）が担い、ここは実プロセスの入口と拒否文の書式を確かめる。
+// ケースの実行は文字列をhookへ渡すだけで、実行はしない。exec_command（shell=sh）とBashの両方を検査し、
+// 拒否の応答は区分と検知した語を含むこと、通過の応答は空のJSONであること、ファイルfixtureが変更されないことまで確認する。
+const ruleRows: { id: string; tool: string; shell: string | null; input: string; expect: string; category: string; token?: string }[] = JSON.parse(
+  await readFile(join(import.meta.dir, "..", "src", "rust", "protocol", "hook", "rules.json"), "utf8"));
+// 単体テスト用の固定CLIパス・設定パス（C:\fixture\prunlet.exe・C:\fixture\config.json）を、検証対象のexeと設定のパスへ置き換える。実プロセスは検証対象のexeしか信頼しない。
+// EncodedCommand の中身（UTF-16LE の Base64）も復号して置き換え、同じ形のまま再符号化して流す（skipしない）。
+const swapFixturePaths = (text: string) => text.replace(/C:\\fixture\\prunlet\.exe/gi, () => executable).replace(/C:\\fixture\\config\.json/gi, () => config);
+const convertFixturePaths = (text: string) => swapFixturePaths(text.replace(/[A-Za-z0-9+/]{16,}={0,2}/g, (token) => {
+  const decoded = Buffer.from(token, "base64").toString("utf16le");
+  if (!/C:\\fixture\\(prunlet\.exe|config\.json)/i.test(decoded)) return token;
+  return Buffer.from(swapFixturePaths(decoded), "utf16le").toString("base64");
+}));
+const posixCases = ruleRows
+  .filter((row) => row.tool === "Bash" && row.shell === null)
+  .map((row) => ({
+    name: row.id,
+    command: convertFixturePaths(row.input),
+    pass: row.expect === "allow",
+    // 拒否文は `Prunlet rejected this command: <区分> (<規則ID>); detected token "<語>"; interpretation=...`
+    category: row.category,
+    token: row.token ?? undefined,
+  }));
 assert(posixCases.length > 0);
 const hookFixture = join(root, "hook-posix-fixture.txt");
 await writeFile(hookFixture, "hook fixture");
@@ -161,15 +178,18 @@ for (const item of posixCases) {
       assert.deepEqual(output, {}, `${label}: expected the hook to allow it`);
     } else {
       assert.equal(output.hookSpecificOutput?.permissionDecision, "deny", `${label}: expected the hook to deny it`);
-      // 拒否の検知理由（POSIX規則の文言と検知token）まで照合する。理由を問わない拒否は合格にしない。
-      assert(item.reason, `${label}: a denied case needs a reason`);
-      assert(String(output.hookSpecificOutput?.permissionDecisionReason ?? "").includes(item.reason),
-        `${label}: unexpected denial reason: ${output.hookSpecificOutput?.permissionDecisionReason}`);
+      // 拒否の区分と検知した語まで照合する。理由を問わない拒否は合格にしない。
+      assert(item.category, `${label}: a denied case needs a category`);
+      const reasonText = String(output.hookSpecificOutput?.permissionDecisionReason ?? "");
+      assert(reasonText.startsWith(`Prunlet rejected this command: ${item.category}`), `${label}: unexpected denial reason: ${reasonText}`);
+      if (item.token !== undefined) {
+        assert(reasonText.includes(`detected token ${JSON.stringify(item.token)}`), `${label}: unexpected detected token: ${reasonText}`);
+      }
     }
   }
 }
 const hookFixtureAfter = await lstat(hookFixture);
 assert.equal(hookFixtureAfter.ino, hookFixtureBefore.ino);
 assert.equal(await readFile(hookFixture, "utf8"), "hook fixture");
-cases.push(`hook-posix-cases-${posixCases.length}`);
+cases.push(`hook-rules-cases-${posixCases.length}`);
 console.log(JSON.stringify({ passed: cases.length, runtime: info.runtime, cases }));

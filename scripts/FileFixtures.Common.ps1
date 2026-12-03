@@ -66,21 +66,6 @@ function New-FileFixtureCaseSensitiveFile {
     param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Scope,[Parameter(Mandatory)][string]$ExpectedParentId,[Parameter(Mandatory)][byte[]]$Content)
     $null=Invoke-PrunletFixture -Operation 'file.case_sensitive.create' -Arguments @{path=$Path;scope=$Scope;expectedParentId=$ExpectedParentId;contentBase64=[Convert]::ToBase64String($Content)}
 }
-function Get-FileFixtureTimes {
-    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Scope)
-    $id=Get-FileFixtureIdentity -Path $Path
-    Invoke-PrunletFixture -Operation 'file.times.read' -Arguments @{path=$Path;scope=$Scope;expectedId=$id}
-}
-function Set-FileFixtureChangeTime {
-    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Scope)
-    $id=Get-FileFixtureIdentity -Path $Path
-    $null=Invoke-PrunletFixture -Operation 'file.times.change' -Arguments @{path=$Path;scope=$Scope;expectedId=$id}
-}
-function Get-FileFixtureListedChangeTime {
-    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Scope,[Parameter(Mandatory)][string]$Name)
-    $id=Get-FileFixtureIdentity -Path $Path
-    Invoke-PrunletFixture -Operation 'file.times.listed_change' -Arguments @{path=$Path;scope=$Scope;expectedId=$id;name=$Name}
-}
 function Find-FileFixtureBinIdentity {
     param([Parameter(Mandatory)][string]$ExpectedId)
     $items = Invoke-PrunletFixture -Operation 'file.bin.find_identity' -Arguments @{expectedId=$ExpectedId}

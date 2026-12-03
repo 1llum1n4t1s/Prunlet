@@ -90,40 +90,39 @@ pub fn rotate(
                 .max(std::fs::metadata(&current)?.len()),
         )?;
         let mut reused = false;
-        if fixed_absent {
-            if let Some(old_hash) = prior {
-                if let Ok(pin) = plain(
-                    &previous,
-                    GENERIC_READ | GENERIC_WRITE | DELETE,
-                    FILE_SHARE_READ | FILE_SHARE_DELETE,
-                ) {
-                    let mut output = stream(&pin)?;
-                    if native::reject_named_streams(&previous).is_ok()
-                        && hash_stream(&mut output)?.eq_ignore_ascii_case(old_hash)
-                    {
-                        backup = previous_leaf.clone();
-                        candidate = candidate_leaf.clone();
-                        state.rotation_backup_name = backup.clone();
-                        state.rotation_status = "writing".into();
-                        let _guards = budget::with_guards(&[guard, &pin])?;
-                        write_state(root, state)?;
-                        let source = plain(&staged, GENERIC_READ, FILE_SHARE_READ)?;
-                        copy_verified(
-                            &mut stream(&source)?,
-                            &mut output,
-                            std::fs::metadata(&staged)?.len(),
-                            candidate_hash,
-                        )?;
-                        pin.verify_named()?;
-                        native::reject_named_streams(&previous)?;
-                        state.rotation_status = "candidate_ready".into();
-                        write_state(root, state)?;
-                        rename_pinned(&pin, &bin, &candidate)?;
-                        state.rotation_status = "candidate_named".into();
-                        write_state(root, state)?;
-                        reused = true;
-                    }
-                }
+        if fixed_absent
+            && let Some(old_hash) = prior
+            && let Ok(pin) = plain(
+                &previous,
+                GENERIC_READ | GENERIC_WRITE | DELETE,
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
+            )
+        {
+            let mut output = stream(&pin)?;
+            if native::reject_named_streams(&previous).is_ok()
+                && hash_stream(&mut output)?.eq_ignore_ascii_case(old_hash)
+            {
+                backup = previous_leaf.clone();
+                candidate = candidate_leaf.clone();
+                state.rotation_backup_name = backup.clone();
+                state.rotation_status = "writing".into();
+                let _guards = budget::with_guards(&[guard, &pin])?;
+                write_state(root, state)?;
+                let source = plain(&staged, GENERIC_READ, FILE_SHARE_READ)?;
+                copy_verified(
+                    &mut stream(&source)?,
+                    &mut output,
+                    std::fs::metadata(&staged)?.len(),
+                    candidate_hash,
+                )?;
+                pin.verify_named()?;
+                native::reject_named_streams(&previous)?;
+                state.rotation_status = "candidate_ready".into();
+                write_state(root, state)?;
+                rename_pinned(&pin, &bin, &candidate)?;
+                state.rotation_status = "candidate_named".into();
+                write_state(root, state)?;
+                reused = true;
             }
         }
         if !reused {

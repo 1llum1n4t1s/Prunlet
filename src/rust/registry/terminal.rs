@@ -309,12 +309,12 @@ fn expire(store: &Store, id: &str) -> Result<()> {
                 .as_ref()
                 .context("Missing fixed cleanup authority")?
                 .verify_current()?;
-            sec::delete_permanent_fixed(pin.raw(), false, false)?;
+            sec::delete_permanent_fixed(pin.raw(), false)?;
             #[cfg(test)]
             fault_checkpoint("member.consumed", store, id);
         }
         drop(held);
-        sec::delete_permanent_fixed(directory.raw(), false, false)?;
+        sec::delete_permanent_fixed(directory.raw(), false)?;
         drop(directory);
     }
     #[cfg(test)]

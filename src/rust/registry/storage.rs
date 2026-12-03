@@ -313,7 +313,7 @@ impl Held {
     // 読み取った同じDELETE handleを最終dispositionまで保持する。再openしない。
     pub fn consume(self) -> Result<()> {
         self.verify_current()?;
-        sec::delete_permanent_fixed(self.pin.raw(), false, false)
+        sec::delete_permanent_fixed(self.pin.raw(), false)
     }
     pub fn decode<T: DeserializeOwned + Serialize>(&self) -> Result<T> {
         decode(&self.bytes)
@@ -377,7 +377,7 @@ pub fn validate_publication(
 pub fn remove(path: &Path) -> Result<()> {
     let pin = sec::open_lifecycle_delete(path)?;
     verify(&pin, false)?;
-    sec::delete_permanent_fixed(pin.raw(), false, false)
+    sec::delete_permanent_fixed(pin.raw(), false)
 }
 pub fn write_handle(handle: HANDLE, bytes: &[u8]) -> Result<()> {
     let mut writer = file(handle)?;
@@ -932,7 +932,8 @@ impl<'a> Store<'a> {
         let mut held = vec![manifest];
         let mut receipts = HashSet::new();
         for name in win::directory_names(parent.raw())? {
-            if matches!(name.as_str(), MANIFEST | SNAPSHOT | "operation.lock") || skip.contains(&name)
+            if matches!(name.as_str(), MANIFEST | SNAPSHOT | "operation.lock")
+                || skip.contains(&name)
             {
                 continue;
             }
@@ -1482,14 +1483,14 @@ impl<'a> Store<'a> {
                 file(lock.raw())?.metadata()?.len() == 0,
                 "Registry operation lock is not empty."
             );
-            sec::delete_permanent_fixed(lock.raw(), false, false)?;
+            sec::delete_permanent_fixed(lock.raw(), false)?;
         }
         verify(directory, true)?;
         ensure!(
             win::directory_names(directory.raw())?.is_empty(),
             "Registry record directory is not empty; retained."
         );
-        sec::delete_permanent_fixed(directory.raw(), false, false)
+        sec::delete_permanent_fixed(directory.raw(), false)
     }
 }
 // manifest公開前の記録の分類結果（Store::unpublished）。新しい永続fieldは作らずファイル構成から導出する。
@@ -1639,7 +1640,7 @@ impl Record {
             hex::encode(digest.finalize()) == self.manifest.sha256,
             "Registry snapshot bytes changed before consumption."
         );
-        sec::delete_permanent_fixed(pin.raw(), false, false)?;
+        sec::delete_permanent_fixed(pin.raw(), false)?;
         self.snapshot = None;
         Ok(())
     }

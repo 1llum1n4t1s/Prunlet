@@ -422,13 +422,12 @@ pub fn execute(config: &Config, args: &Value, progress: Option<Progress>) -> Res
         }
     }
     for name in win::directory_names(store.registry.raw())? {
-        if name.ends_with(".terminal.json.pending")
-            || name.ends_with(".terminal-cleanup.json.pending")
+        if (name.ends_with(".terminal.json.pending")
+            || name.ends_with(".terminal-cleanup.json.pending"))
+            && let Err(e) = super::terminal::inspect_member(&store, &name, apply)
         {
-            if let Err(e) = super::terminal::inspect_member(&store, &name, apply) {
-                result.registry_ready = false;
-                result.warnings.push(e.to_string());
-            }
+            result.registry_ready = false;
+            result.warnings.push(e.to_string());
         }
     }
     if !apply && !evaluated {

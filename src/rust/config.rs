@@ -102,13 +102,15 @@ fn configuration_text(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(b"\xff\xfe\0\0") || bytes.starts_with(b"\0\0\xfe\xff") {
         let little = bytes[0] == 0xff;
         let bytes = &bytes[4..];
-        if bytes.len() % 4 != 0 {
+        if !bytes.len().is_multiple_of(4) {
             bail!("Invalid UTF-32 configuration.");
         }
         return bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| {
-                let raw = <[u8; 4]>::try_from(c).unwrap();
+                let raw = *c;
                 let n = if little {
                     u32::from_le_bytes(raw)
                 } else {
@@ -122,11 +124,13 @@ fn configuration_text(bytes: &[u8]) -> Result<String> {
     if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
         let little = bytes[0] == 0xff;
         let bytes = &bytes[2..];
-        if bytes.len() % 2 != 0 {
+        if !bytes.len().is_multiple_of(2) {
             bail!("Invalid UTF-16 configuration.");
         }
         let words: Vec<_> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| {
                 if little {
                     u16::from_le_bytes([c[0], c[1]])
@@ -223,10 +227,10 @@ impl ConfigData {
         if self.registry_scope == "nativeWindows" && self.registry_session_file.is_none() {
             bail!("nativeWindows requires an absolute registrySessionFile.");
         }
-        if let Some(path) = &self.registry_session_file {
-            if crate::platform::path::absolute(Path::new(path))? != Path::new(path) {
-                bail!("registrySessionFile must be a canonical absolute path.");
-            }
+        if let Some(path) = &self.registry_session_file
+            && crate::platform::path::absolute(Path::new(path))? != Path::new(path)
+        {
+            bail!("registrySessionFile must be a canonical absolute path.");
         }
         Ok(())
     }

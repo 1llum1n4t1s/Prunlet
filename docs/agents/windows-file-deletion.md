@@ -12,7 +12,7 @@ Windowsの管理者起動はsandbox権限申請と区別する。許可済みの
 
 ## 大文字と小文字を区別するフォルダー
 
-- case-sensitive属性のフォルダーを含むツリーは拒否しない。`verify_handle`が最終パスを完全一致で比べ、子のパスは列挙した正確な名前から作るので、`Case.txt`と`case.txt`は別の実体として永久削除（`permanent_delete`）と待機キューの受け付け（`Snapshot::capture`）を通る。
-- 捕捉後に大小違いの名前が足された場合、同期の永久削除は各フォルダーを消す直前の`directory_is_empty`で止まり、捕捉済みの子は消えている。名前一覧の照合は待機キューの基準（`Snapshot::verify`と`matches_tree`）だけが行う。
+- case-sensitive属性のフォルダーを含むツリーは拒否しない。`verify_handle`が最終パスを完全一致で比べ、子のパスは列挙した正確な名前から作るので、`Case.txt`と`case.txt`は別の実体として永久削除（`permanent_delete`の2パス）を通る。
+- 捕捉後に大小違いの名前が足された場合、永久削除は各フォルダーを消す直前の空確認（`ensure_empty`）で止まり、捕捉済みの子は消えている。名前一覧の照合は行わない（待機キューの廃止で、照合の基準もなくなった）。
 - 保存領域（metadata・設定・記録の置き場）は区別フォルダーを拒否し（`reject_case_sensitive`）、Prunletは属性を外さない。
 - 1回の要求で`X\a`と`X\A`を両方指定すると、`reject_overlapping`が大小を無視して比べるため要求全体を拒否する。要求を分けるか、親を`--recursive`で渡す。

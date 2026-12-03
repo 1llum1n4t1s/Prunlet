@@ -1,7 +1,5 @@
 mod fd_limit;
-mod mach;
 pub mod path;
-mod queue;
 #[allow(unexpected_cfgs)]
 #[cfg(all(debug_assertions, prunlet_macos_race_tests))]
 mod race_tests;
@@ -9,7 +7,7 @@ mod security;
 pub(crate) mod startup;
 
 use crate::{config::Config, service::Progress};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -301,11 +299,10 @@ struct Tree {
 }
 struct FdBudget {
     capacity: usize,
-    queue: bool,
     cache: std::collections::BTreeMap<PathBuf, Pinned>,
 }
 impl FdBudget {
-    fn new(queue: bool) -> Result<Self> {
+    fn new() -> Result<Self> {
         fd_limit::raise_nofile_limit();
         let mut limits: libc::rlimit = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
@@ -313,14 +310,8 @@ impl FdBudget {
         }
         let used = fs::read_dir("/dev/fd")?.count();
         let available = (limits.rlim_cur as usize).saturating_sub(used + 64);
-        let capacity = if queue {
-            available.min(4096)
-        } else {
-            available
-        };
         Ok(Self {
-            capacity,
-            queue,
+            capacity: available,
             cache: std::collections::BTreeMap::new(),
         })
     }
@@ -330,13 +321,10 @@ impl FdBudget {
             return Ok(pinned.clone());
         }
         if self.cache.len() >= self.capacity {
-            if !self.queue || self.capacity < 4096 {
-                bail!(
-                    "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
-                    fd_limit::SPLIT_HINT
-                );
-            }
-            bail!("At most 4096 nodes and ancestors may be retained");
+            bail!(
+                "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
+                fd_limit::SPLIT_HINT
+            );
         }
         let pinned = Pinned::open(path)?;
         self.cache.insert(path.to_path_buf(), pinned.clone());
@@ -349,13 +337,10 @@ impl FdBudget {
             return Ok(pinned.clone());
         }
         if self.cache.len() >= self.capacity {
-            if !self.queue || self.capacity < 4096 {
-                bail!(
-                    "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
-                    fd_limit::SPLIT_HINT
-                );
-            }
-            bail!("At most 4096 nodes and ancestors may be retained");
+            bail!(
+                "RLIMIT_NOFILE cannot safely retain this request; no targets were changed. {}",
+                fd_limit::SPLIT_HINT
+            );
         }
         let pinned = Pinned::open_at(parent, path)?;
         self.cache.insert(path.to_path_buf(), pinned.clone());
@@ -404,6 +389,7 @@ fn scan_directory(directory: &Pinned, mut observe: impl FnMut(&std::ffi::OsStr))
     directory.verify_name()?;
     Ok(())
 }
+#[cfg(test)]
 fn directory_names(directory: &Pinned) -> Result<Vec<std::ffi::OsString>> {
     let mut names = Vec::new();
     scan_directory(directory, |name| names.push(name.to_os_string()))?;
@@ -507,27 +493,7 @@ mod directory_scan_tests {
         assert!(parked.join("first").exists() && parked.join("second").exists());
     }
 }
-fn snapshot(path: &Path, recursive: bool, queue: bool, budget: &mut FdBudget) -> Result<Tree> {
-    fn visit(
-        path: &Path,
-        parent: &Pinned,
-        recursive: bool,
-        nodes: &mut Vec<Pinned>,
-        budget: &mut FdBudget,
-    ) -> Result<()> {
-        let pinned = budget.pin_at(parent, path)?;
-        if pinned.id.is_dir() {
-            if recursive {
-                for child in directory_names(&pinned)? {
-                    visit(&path.join(child), &pinned, recursive, nodes, budget)?;
-                }
-            } else if !directory_is_empty(&pinned)? {
-                bail!("Nonempty directory requires recursive=true");
-            }
-        }
-        nodes.push(pinned);
-        Ok(())
-    }
+fn snapshot(path: &Path, recursive: bool, budget: &mut FdBudget) -> Result<Tree> {
     let mut tree = Tree {
         nodes: Vec::new(),
         parents: Vec::new(),
@@ -546,17 +512,12 @@ fn snapshot(path: &Path, recursive: bool, queue: bool, budget: &mut FdBudget) ->
         .first()
         .context("Missing pinned parent")?
         .clone();
-    if queue {
-        visit(path, &parent, recursive, &mut tree.nodes, budget)?;
-    } else {
-        // 同期Trashはroot entryだけを移す。子を操作・追跡せず、待機予約だけが
-        // 全子の変更検知を必要とする。大きなtreeの子FDを保持しない。
-        let pinned = budget.pin_at(&parent, path)?;
-        if pinned.id.is_dir() && !recursive && !directory_is_empty(&pinned)? {
-            bail!("Nonempty directory requires recursive=true");
-        }
-        tree.nodes.push(pinned);
+    // Trashはroot entryだけを移す。子を操作・追跡せず、大きなtreeの子FDを保持しない。
+    let pinned = budget.pin_at(&parent, path)?;
+    if pinned.id.is_dir() && !recursive && !directory_is_empty(&pinned)? {
+        bail!("Nonempty directory requires recursive=true");
     }
+    tree.nodes.push(pinned);
     verify_tree(&tree)?;
     Ok(tree)
 }
@@ -681,40 +642,12 @@ pub fn execute(
     progress: Option<Progress>,
 ) -> Result<Value> {
     validate_config(config)?;
-    if command != "delete" {
-        return queue::execute(config, command, args, progress);
-    }
-    execute_delete(config, args, progress, None)
+    ensure!(command == "delete", "Unsupported command: {command}");
+    execute_delete(config, args, progress)
 }
 
-pub(super) struct Reservation {
-    prepared: Vec<(PathBuf, Tree)>,
-}
-
-pub(super) fn prepare_queue(config: &Config, args: &Value) -> Result<Reservation> {
-    let mut dry = args.clone();
-    dry["dryRun"] = json!(true);
-    let mut capture = None;
-    execute_delete_inner(config, &dry, None, None, Some(&mut capture))?;
-    capture.context("Queue preflight did not produce a reservation")
-}
-
-pub(super) fn execute_delete(
-    config: &Config,
-    args: &Value,
-    progress: Option<Progress>,
-    reservation: Option<Reservation>,
-) -> Result<Value> {
-    execute_delete_inner(config, args, progress, reservation, None)
-}
 #[allow(unexpected_cfgs)]
-pub(super) fn execute_delete_inner(
-    config: &Config,
-    args: &Value,
-    progress: Option<Progress>,
-    mut reservation: Option<Reservation>,
-    capture: Option<&mut Option<Reservation>>,
-) -> Result<Value> {
+fn execute_delete(config: &Config, args: &Value, progress: Option<Progress>) -> Result<Value> {
     let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let recursive = args
         .get("recursive")
@@ -730,11 +663,7 @@ pub(super) fn execute_delete_inner(
     let _lock = lock(config, progress.as_ref())?;
     let metadata = path::resolve(Path::new(&config.data.backup_directory), true, false)?;
     let config_path = path::resolve(&config.path, true, false)?;
-    let mut protected_roots = vec![
-        metadata.clone(),
-        config_path.clone(),
-        queue::reserved_namespace_path()?,
-    ];
+    let mut protected_roots = vec![metadata.clone(), config_path.clone()];
     if let Some(root) = startup::installation_root()? {
         protected_roots.push(root);
     }
@@ -743,9 +672,7 @@ pub(super) fn execute_delete_inner(
     }
     let mut prepared = Vec::new();
     let mut errors = Vec::new();
-    let reserved = reservation.is_some();
-    let queue_capture = capture.is_some();
-    let mut budget = FdBudget::new(queue_capture)?;
+    let mut budget = FdBudget::new()?;
     for value in raw {
         let input = value.as_str().context("path must be a string")?;
         let prepare = (|| -> Result<(PathBuf, Option<Tree>)> {
@@ -764,21 +691,10 @@ pub(super) fn execute_delete_inner(
             }
             #[cfg(all(debug_assertions, prunlet_macos_race_tests))]
             race_tests::barrier("delete-before-snapshot", json!({"path":p}))?;
-            let tree = if let Some(held) = reservation.as_mut() {
-                let index = held
-                    .prepared
-                    .iter()
-                    .position(|(name, _)| name == &p)
-                    .context("Path differs from the registered target")?;
-                let (_, tree) = held.prepared.remove(index);
-                verify_tree(&tree)?;
-                Some(tree)
-            } else {
-                match fs::symlink_metadata(&p) {
-                    Ok(_) => Some(snapshot(&p, recursive, queue_capture, &mut budget)?),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(e.into()),
-                }
+            let tree = match fs::symlink_metadata(&p) {
+                Ok(_) => Some(snapshot(&p, recursive, &mut budget)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
             };
             if let Some(tree) = &tree {
                 let root = &tree.nodes.last().context("Empty snapshot")?.id;
@@ -835,32 +751,12 @@ pub(super) fn execute_delete_inner(
             }
         }
     }
-    if reservation.as_ref().is_some_and(|r| !r.prepared.is_empty()) {
-        bail!("Registered target set changed; targets were preserved");
-    }
-    if let Some(capture) = capture {
-        if errors.iter().any(Option::is_some) || prepared.iter().any(|(_, tree)| tree.is_none()) {
-            bail!(
-                "Queue preflight failed; targets were preserved: {:?}",
-                errors
-            );
-        }
-        *capture = Some(Reservation {
-            prepared: prepared
-                .into_iter()
-                .map(|(path, tree)| (path, tree.unwrap()))
-                .collect(),
-        });
-        return Ok(json!({"dryRun":true,"items":[],"warnings":[]}));
-    }
     if !dry_run && !errors.iter().any(Option::is_some) {
         let mut identities = std::collections::BTreeSet::new();
         for (index, (_, tree)) in prepared.iter().enumerate() {
             if let Some(tree) = tree {
                 for node in &tree.nodes {
-                    let already_locked = reserved;
-                    if !already_locked
-                        && node.id.mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFLNK)
+                    if node.id.mode & u32::from(libc::S_IFMT) != u32::from(libc::S_IFLNK)
                         && identities.insert((node.id.dev, node.id.ino))
                         && let Err(e) = FileExt::try_lock_exclusive(node.file.as_ref())
                     {

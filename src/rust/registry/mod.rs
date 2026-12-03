@@ -501,14 +501,14 @@ fn delete(
             warning(&mut result, &message);
         }
     }
-    if let Some(mut privileges) = privileges {
-        if let Err(e) = privileges.finish() {
-            let id = result["operationId"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_string();
-            privilege_failure(&mut result, &e, committed, "deletion", &id);
-        }
+    if let Some(mut privileges) = privileges
+        && let Err(e) = privileges.finish()
+    {
+        let id = result["operationId"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        privilege_failure(&mut result, &e, committed, "deletion", &id);
     }
     Ok(result)
 }
@@ -623,10 +623,10 @@ fn restore(
     for note in store.take_notes() {
         warning(&mut result, &note);
     }
-    if let Some(mut privileges) = privileges {
-        if let Err(e) = privileges.finish() {
-            privilege_failure(&mut result, &e, committed, "restoration", id);
-        }
+    if let Some(mut privileges) = privileges
+        && let Err(e) = privileges.finish()
+    {
+        privilege_failure(&mut result, &e, committed, "restoration", id);
     }
     drop(record);
     if let Err(e) = terminal::capture(store, id) {
@@ -781,13 +781,11 @@ pub(super) fn purge(store: &storage::Store, id: &str, apply: bool) -> Result<Val
         );
     }
     drop(record);
-    if apply {
-        if let Err(e) = terminal::capture(store, id) {
-            warning(
-                &mut result,
-                &format!("Registry terminal metadata retained: {e}"),
-            );
-        }
+    if apply && let Err(e) = terminal::capture(store, id) {
+        warning(
+            &mut result,
+            &format!("Registry terminal metadata retained: {e}"),
+        );
     }
     Ok(result)
 }
@@ -873,15 +871,13 @@ fn scan_member_exists(store: &storage::Store, name: &str) -> Result<bool> {
     storage::exists(&store.root.join(name))
 }
 #[cfg(windows)]
-fn scan(
-    store: &storage::Store,
-    apply: bool,
-    warnings: &mut Vec<String>,
-) -> Result<(
+/// `scan`の戻り値。件数・評価済みか・（名前, 時刻）の一覧。
+type ScanOutcome = (
     u64,
     bool,
     Vec<(String, chrono::DateTime<chrono::FixedOffset>)>,
-)> {
+);
+fn scan(store: &storage::Store, apply: bool, warnings: &mut Vec<String>) -> Result<ScanOutcome> {
     let mut bytes = 0u64;
     let mut known = true;
     let mut candidates = vec![];

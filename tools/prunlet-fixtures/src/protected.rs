@@ -505,11 +505,13 @@ fn query_name(key: Handle) -> Result<Value> {
     status(unsafe { NtQueryKey(key, 3, data.as_mut_ptr().cast(), size, &mut size) })?;
     let bytes = u32::from_ne_bytes(data[0..4].try_into()?) as usize;
     ensure!(
-        bytes % 2 == 0 && bytes <= data.len() - 4,
+        bytes.is_multiple_of(2) && bytes <= data.len() - 4,
         "Invalid native key name"
     );
     let utf16 = data[4..4 + bytes]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|x| u16::from_ne_bytes([x[0], x[1]]))
         .collect::<Vec<_>>();
     Ok(json!(String::from_utf16(&utf16)?))

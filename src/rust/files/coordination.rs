@@ -7,9 +7,7 @@ use crate::{
     service::Progress,
 };
 use anyhow::{Result, bail};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{Condvar, Mutex},
@@ -124,24 +122,7 @@ fn acquire_core(
     }
     native::reject_named_streams(&lock)?;
     if let Some(targets) = targets {
-        let mut claims: BTreeMap<u32, bool> = BTreeMap::new();
-        for target in targets {
-            let mut current = Some(target.as_path());
-            let mut exclusive = true;
-            while let Some(path) = current {
-                let name =
-                    native::invariant_uppercase(path.to_string_lossy().trim_end_matches('\\'))?;
-                let hash = Sha256::digest(name.as_bytes());
-                let slot = u16::from_le_bytes([hash[0], hash[1]]) as u32;
-                claims
-                    .entry(slot)
-                    .and_modify(|e| *e |= exclusive)
-                    .or_insert(exclusive);
-                exclusive = false;
-                current = path.parent();
-            }
-        }
-        for (slot, exclusive) in claims {
+        for (slot, exclusive) in super::decide::claim_slots(targets, native::invariant_uppercase)? {
             loop {
                 let mut overlap: OVERLAPPED = unsafe { std::mem::zeroed() };
                 overlap.Anonymous.Anonymous.Offset = slot + 1;
@@ -178,23 +159,44 @@ fn acquire_core(
         _handle: Some(handle),
     })
 }
-static WORKERS: Mutex<usize> = Mutex::new(0);
-static AVAILABLE: Condvar = Condvar::new();
-pub struct WorkerSlot;
-impl WorkerSlot {
-    pub fn acquire() -> Self {
-        let mut count = WORKERS.lock().unwrap_or_else(|x| x.into_inner());
-        while *count >= 4 {
-            count = AVAILABLE.wait(count).unwrap_or_else(|x| x.into_inner());
+/// 同時に動かすworkerの上限（4）を数える枠。本番はプロセス共通の`GLOBAL_WORKERS`を使い、
+/// テストは呼び出しごとに新しい枠を使って、並列に走る別のテストの枠を取り合わない。
+pub struct WorkerPool {
+    count: Mutex<usize>,
+    available: Condvar,
+}
+impl WorkerPool {
+    pub const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            available: Condvar::new(),
         }
-        *count += 1;
-        Self
     }
 }
-impl Drop for WorkerSlot {
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub static GLOBAL_WORKERS: WorkerPool = WorkerPool::new();
+pub struct WorkerSlot<'a>(&'a WorkerPool);
+impl<'a> WorkerSlot<'a> {
+    pub fn acquire(pool: &'a WorkerPool) -> Self {
+        let mut count = pool.count.lock().unwrap_or_else(|x| x.into_inner());
+        while *count >= 4 {
+            count = pool
+                .available
+                .wait(count)
+                .unwrap_or_else(|x| x.into_inner());
+        }
+        *count += 1;
+        Self(pool)
+    }
+}
+impl Drop for WorkerSlot<'_> {
     fn drop(&mut self) {
-        let mut count = WORKERS.lock().unwrap_or_else(|x| x.into_inner());
+        let mut count = self.0.count.lock().unwrap_or_else(|x| x.into_inner());
         *count -= 1;
-        AVAILABLE.notify_one();
+        self.0.available.notify_one();
     }
 }

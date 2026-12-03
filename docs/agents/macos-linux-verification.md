@@ -2,7 +2,7 @@
 
 ## Apple Silicon
 
-Apple Silicon実機で`aarch64-apple-darwin`をビルドし、`CARGO_TARGET_DIR`と`TMPDIR`をリポジトリ外に置く。通常ビルドの`prunlet`で`Verify-MacRecordlessFiles.py`を実行し、Mach・パス境界は隔離した`PRUNLET_MACOS_UNIT_TEST_ROOT`で`cargo test --locked --lib -- --test-threads=1`を実行する。待機キュー・競合・起動時更新の変更では、影響に応じて`Verify-MacQueueIpc.py`・`Verify-MacRaceBoundaries.py`・`Verify-MacStartupUpdate.ts`を実行する。障害注入とR2応答の置換・テスト鍵の受理は`prunlet_macos_race_tests`を指定したデバッグビルドに限定する（Windowsは`prunlet_windows_update_tests`、Linuxは`prunlet_linux_update_tests`）。引数、署名済み更新候補、判定範囲は[Apple Siliconの検証](../verification.md#apple-siliconの検証)を参照する。
+Apple Silicon実機で`aarch64-apple-darwin`をビルドし、`CARGO_TARGET_DIR`と`TMPDIR`をリポジトリ外に置く。通常ビルドの`prunlet`で`Verify-MacRecordlessFiles.py`を実行し、パス境界は隔離した`PRUNLET_MACOS_UNIT_TEST_ROOT`で`cargo test --locked --lib -- --test-threads=1`を実行する。競合・起動時更新の変更では、影響に応じて`Verify-MacRaceBoundaries.py`・`Verify-MacStartupUpdate.ts`を実行する（待機キューとMach IPCは廃止し、`Verify-MacQueueIpc.py`も撤去した）。障害注入とR2応答の置換・テスト鍵の受理は`prunlet_macos_race_tests`を指定したデバッグビルドに限定する（Windowsは`prunlet_windows_update_tests`、Linuxは`prunlet_linux_update_tests`）。引数、署名済み更新候補、判定範囲は[Apple Siliconの検証](../verification.md#apple-siliconの検証)を参照する。
 
 公開用ビルドは`bash scripts/Publish-PrunletMac.sh <外部の新規出力先> <40桁SHA>`をクリーンな対象コミットで実行する。
 

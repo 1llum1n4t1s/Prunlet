@@ -496,6 +496,8 @@ pub fn copy_verified(
     output.seek(SeekFrom::Start(0))?;
     Ok(())
 }
+// 引数の構造体化は呼び出し側と検証を広く変えるため、引数の多さを許容する。
+#[allow(clippy::too_many_arguments)]
 pub fn stage_product(
     root: &Path,
     state: &mut UpdateState,
@@ -1801,6 +1803,8 @@ fn prior_stage_provenance(
     Ok(None)
 }
 
+// 引数の構造体化は呼び出し側と検証を広く変えるため、引数の多さを許容する。
+#[allow(clippy::too_many_arguments)]
 fn prepare_from(
     root: &Path,
     repository: &str,
@@ -2757,7 +2761,8 @@ mod manual_install_tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
-    fn auxiliary_hashes(tag: &str) -> (BTreeMap<String, String>, Vec<(String, Vec<u8>)>) {
+    type AuxiliaryFixture = (BTreeMap<String, String>, Vec<(String, Vec<u8>)>);
+    fn auxiliary_hashes(tag: &str) -> AuxiliaryFixture {
         let mut map = BTreeMap::new();
         let mut files = Vec::new();
         for name in AUXILIARY_NAMES {

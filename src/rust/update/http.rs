@@ -144,9 +144,7 @@ fn parse_environment_proxy(value: &str) -> Option<EnvironmentProxy> {
     // URL型がscopeを表せなくても、設定を無効扱いにしてOS経路へ戻さない。
     let host = scoped_host.as_deref().unwrap_or(host);
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).ok()?;
-    if url.host_str().is_none() {
-        return None;
-    }
+    url.host_str()?;
     if scheme.starts_with("socks") {
         // .NETはSOCKSでも省略portを80へ固定する。一般的な1080既定へ戻さない。
         url.set_port(Some(port)).ok()?;
@@ -186,12 +184,12 @@ fn unescape_userinfo(value: &str) -> String {
             let sequence = (0..count)
                 .map(|offset| escaped(index + offset * 3))
                 .collect::<Option<Vec<_>>>();
-            if let Some(sequence) = sequence.filter(|v| std::str::from_utf8(v).is_ok()) {
-                if !sequence.is_empty() {
-                    bytes.extend_from_slice(&sequence);
-                    index += count * 3;
-                    continue;
-                }
+            if let Some(sequence) = sequence.filter(|v| std::str::from_utf8(v).is_ok())
+                && !sequence.is_empty()
+            {
+                bytes.extend_from_slice(&sequence);
+                index += count * 3;
+                continue;
             }
         }
         bytes.push(source[index]);
