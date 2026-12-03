@@ -541,13 +541,23 @@ struct ContextState {
     sender: mpsc::Sender<Event>,
     buffer: UnsafeCell<Box<[u8; NATIVE_READ_BUFFER]>>,
     _proxy_name: Option<Vec<u16>>,
+    /// 生成時に設定されていたテスト用カウンター（Dropで減らす）。
+    #[cfg(test)]
+    test_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 #[cfg(test)]
-static LIVE_CONTEXTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// 現在のテストが作った文脈だけを数えるカウンター。他テスト・他モジュールの文脈や、
+    /// 前のテストの文脈がWinHTTPのcallbackで遅れて解放される影響を受けないようにする。
+    static TEST_CONTEXT_COUNTER: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
 #[cfg(test)]
 impl Drop for ContextState {
     fn drop(&mut self) {
-        LIVE_CONTEXTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(counter) = &self.test_counter {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 // 同じrequestには一度に一つだけReadDataを発行する。bufferを読むのは
@@ -800,9 +810,13 @@ impl NativeReader {
                 sender,
                 buffer: UnsafeCell::new(Box::new([0; NATIVE_READ_BUFFER])),
                 _proxy_name: proxy_name,
+                #[cfg(test)]
+                test_counter: TEST_CONTEXT_COUNTER.with(|c| c.borrow().clone()),
             });
             #[cfg(test)]
-            LIVE_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(counter) = &state.test_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let raw = Arc::into_raw(state.clone()) as usize;
             if WinHttpSetOption(
                 request.0,
@@ -1200,7 +1214,7 @@ mod transport_tests {
     }
     #[test]
     fn scoped_proxy_endpoint_reaches_each_transport() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let raw = std::env::var("PRUNLET_SCOPE_FIXTURE_HOST").unwrap_or_else(|_| "::1%0".into());
         validate_scoped_host(&raw).unwrap();
         let (address, scope) = raw.split_once('%').unwrap();
@@ -1447,7 +1461,7 @@ mod transport_tests {
     }
     #[test]
     fn native_proxy_entry_preserves_https_gateway_and_http_connect() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (plain, plain_error) = observe_proxy(false);
         assert!(
             proxy_prefix_matches(&plain, false),
@@ -1461,12 +1475,13 @@ mod transport_tests {
     }
     #[test]
     fn native_network_deadline_closes_request_and_releases_callback_context() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for credentials in [
             None,
             Some((&ProxyCredentials::Default, WINHTTP_AUTH_SCHEME_NTLM)),
         ] {
-            let before = LIVE_CONTEXTS.load(std::sync::atomic::Ordering::SeqCst);
+            let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            TEST_CONTEXT_COUNTER.with(|c| *c.borrow_mut() = Some(counter.clone()));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
@@ -1492,6 +1507,7 @@ mod transport_tests {
             )
             .err()
             .expect("A stalled proxy unexpectedly completed");
+            TEST_CONTEXT_COUNTER.with(|c| *c.borrow_mut() = None);
             assert!(
                 error
                     .chain()
@@ -1505,14 +1521,12 @@ mod transport_tests {
             );
             worker.join().unwrap();
             let until = Instant::now() + Duration::from_secs(2);
-            while LIVE_CONTEXTS.load(std::sync::atomic::Ordering::SeqCst) != before
-                && Instant::now() < until
-            {
+            while counter.load(std::sync::atomic::Ordering::SeqCst) != 0 && Instant::now() < until {
                 thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(
-                LIVE_CONTEXTS.load(std::sync::atomic::Ordering::SeqCst),
-                before,
+                counter.load(std::sync::atomic::Ordering::SeqCst),
+                0,
                 "Native callback context was not released after closing"
             );
         }
@@ -1535,7 +1549,7 @@ mod transport_tests {
         (url, bytes, sha256)
     }
     fn verify_published_asset(url: &str, expected: u64, sha256: &str) {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut reader = NativeReader::open_route(
             url,
             Instant::now() + Duration::from_secs(120),
@@ -1614,7 +1628,7 @@ mod transport_tests {
     #[test]
     #[ignore = "An explicitly launched local SOCKS relay forwards only the known public release artifact"]
     fn genuine_published_release_through_environment_proxy() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let environment = environment_proxies()
             .unwrap()
             .expect("Explicit fixture proxy required");
@@ -1682,7 +1696,7 @@ mod transport_tests {
     }
     #[test]
     fn proxy_only_autologon_policy_accepts_explicit_proxy_challenge() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -1859,7 +1873,7 @@ mod transport_tests {
     }
     #[test]
     fn explicit_basic_proxy_credentials_wait_for_407() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (status, preemptive, server_auth, basic) = observe_explicit_challenge(false);
         assert_eq!(status, 502);
         assert!(!preemptive);
@@ -1868,7 +1882,7 @@ mod transport_tests {
     }
     #[test]
     fn server_401_on_connect_never_receives_default_proxy_credentials() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (status, preemptive, server_auth, basic) = observe_explicit_challenge(true);
         assert_eq!(status, 401);
         assert!(!preemptive);
