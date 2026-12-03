@@ -159,7 +159,7 @@ text(result.output);
 
 登録するWindows hookコマンドは`<Systemのcmd.exe絶対パス> /d /c call "<prunlet-hook.exe>" --config "<config>" hook --cli-executable "<prunlet.exe>"`です。`prunlet-hook.exe`は`prunlet.exe`と同じexeを同じフォルダーへ別名で配置した入口で、ファイル名によりhook入口として動作し、この5引数の形（configと`--cli-executable`はどちらも絶対パス）だけを受理して、それ以外は理由付きで拒否します。`--cli-executable`の値は拒否時に案内するCLIの実行パスです。Codexは環境の既定シェルをフックへ引き継ぐため、CMDを明示して`call`をCMD内で実行します。登録パスにCMD再展開文字やPowerShellの展開文字（ドル記号・バッククォート）が含まれる場合は、書込み前に自動登録を拒否します。旧`--hook-script <script>`は互換引数として受理するだけで、PowerShell backendを起動しません。更新で配置済み旧backendを退役させる際は、製品バックアップを保全してCoreによるWindowsゴミ箱への削除を使います。
 
-hookは入口から9秒で判定を返します（期限を過ぎたら拒否）。Claude CodeのPreToolUseはhookに設定した`timeout`を超えると検査なしで実行されるため、`timeout`を短く設定する場合も30秒以上を推奨します。各起動の計時は`--config`と同じフォルダーの`.prunlet-hook-timing.<UTC曜日>.jsonl`に追記されます（コマンド本文は記録しません。形式は[フックの計時の記録](agents/hook-timing-log.md)）。
+hookは入口から9秒で判定を返します（期限を過ぎたら拒否）。Claude CodeのPreToolUseはhookに設定した`timeout`を超えると検査なしで実行されるため、`timeout`は判定の期限より長い10秒以上にします。それでもタイムアウトする場合は、`timeout`を延ばして隠さず、計時の記録で遅れた区間を確かめます。各起動の計時は`--config`と同じフォルダーの`.prunlet-hook-timing.<UTC曜日>.jsonl`に追記されます（コマンド本文は記録しません。形式は[フックの計時の記録](agents/hook-timing-log.md)）。
 
 | 入力 | 結果 |
 | --- | --- |
