@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- 削除判定フックの例外E1（`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`に登録した`.exe`だけ管理者起動を許可）を廃止し、E2に置き換えた。WindowsのPowerShellツールの本文では、静的な絶対パスの`.exe`への`Start-Process -Verb RunAs`を登録なしで許可する（任意で`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`）。シェル・インタープリター・Prunlet自身・`Windows`配下は対象外で、`-ArgumentList`・リダイレクト・動的な値は引き続きS7で拒否する。レジストリの登録は読まなくなった。
+- Bash・cmdから入れ子で起動するpwshでは、`-NoProfile`付きでも管理者起動を許可しなくなった（E1では許可していた）。
+- `scripts/Verify-HookParsing.ps1`の`-ElevatedExecutable`を廃止した。
+
 ## 1.1.0 - 2026-12-03
 
 - 1.0.64はLinux向けのテストが通らなかったため、Linux版を公開していない。Linuxでは、1.0.64の項の変更がこの版で初めて配信される。
