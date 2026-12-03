@@ -2,7 +2,7 @@
 //! 規則ごとの入力と期待は `hook/rules.json` の行にあり、`hook/rules_tests.rs` が1行1テストで走らせる。
 use super::super::inspect_with;
 use super::super::model::{ALIAS_DEF_NODE, Arg, Ctx, Interp, PsAnalyzer, PsRequest, Verdict, cat};
-use super::{Analyzer, Client};
+use super::{Analyzer, Client, Trace};
 use serde_json::json;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -54,16 +54,24 @@ fn missing_pwsh_rejects_only_inputs_that_need_it() {
 /// 同時の冷起動でも、どちらの要求も応答を得て、常駐は1つだけ残る（パイプのインスタンスは1）
 #[test]
 fn concurrent_cold_starts_both_succeed() {
+    let _lock = super::cold_lock();
     let client = Client::with_idle(&format!("cold-{}", std::process::id()), 20);
     let handles: Vec<_> = (0..2)
         .map(|_| {
             let c = client.clone();
-            std::thread::spawn(move || c.request("Get-Date", false))
+            std::thread::spawn(move || {
+                let mut trace = Trace::new(&c);
+                let reply = c.request_traced("Get-Date", false, &mut trace);
+                (reply, trace)
+            })
         })
         .collect();
     for h in handles {
-        let reply = h.join().unwrap().expect("応答を得る");
-        assert!(reply.contains("\"ok\":1"), "{reply}");
+        let (reply, mut trace) = h.join().unwrap();
+        let Some(reply) = reply else {
+            panic!("応答を得る\n{}", trace.report());
+        };
+        assert!(reply.contains("\"ok\":1"), "{reply}\n{}", trace.report());
     }
     assert!(client.is_listening() || client.request("Get-Date", false).is_some());
 }
@@ -71,19 +79,34 @@ fn concurrent_cold_starts_both_succeed() {
 /// 最後の要求から idle 秒で自終了し、次の要求がまた起動する。冷・温の時間を出力する
 #[test]
 fn resident_expires_after_idle_and_restarts() {
+    let _lock = super::cold_lock();
     let client = Client::with_idle(&format!("idle-{}", std::process::id()), 2);
+    let mut first = Trace::new(&client);
     let cold = Instant::now();
-    assert!(client.request("Get-Date", false).is_some());
+    let reply = client.request_traced("Get-Date", false, &mut first);
+    assert!(reply.is_some(), "冷起動の要求\n{}", first.report());
     let cold = cold.elapsed();
+    let mut second = Trace::new(&client);
     let warm = Instant::now();
-    assert!(client.request("Get-Date", false).is_some());
+    let reply = client.request_traced("Get-Date", false, &mut second);
+    assert!(reply.is_some(), "温かい要求\n{}", second.report());
     println!("PSAST cold={cold:?} warm={:?}", warm.elapsed());
     std::thread::sleep(Duration::from_millis(4500));
     assert!(!client.is_listening(), "idle 後に終了している");
-    assert!(
-        client.request("Get-Date", false).is_some(),
-        "終了後の要求で再起動する"
-    );
+    let mut restart = Trace::new(&client);
+    let reply = client.request_traced("Get-Date", false, &mut restart);
+    assert!(reply.is_some(), "終了後の要求で再起動する\n{}", restart.report());
+    // idle 終了した常駐はソケットを残すため、Unix では接続拒否のあとに起動する
+    #[cfg(unix)]
+    {
+        let lines = restart.lines();
+        let refused = lines.find("ConnectionRefused");
+        let spawned = lines.find("spawn: ok");
+        assert!(
+            matches!((refused, spawned), (Some(r), Some(s)) if r < s),
+            "Refused の後に spawn する\n{lines}"
+        );
+    }
 }
 
 /// 指摘8: 常駐はフック起動時の作業フォルダーを握らない（固定の場所で起動する）
@@ -99,8 +122,11 @@ fn resident_starts_in_a_fixed_directory() {
 /// 指摘7: 本物の常駐は自分のアカウントとして確認でき、別のアカウントとの照合は拒否側に倒れる
 #[test]
 fn peer_check_accepts_own_account_and_rejects_another() {
+    let _lock = super::cold_lock();
     let client = Client::with_idle(&format!("peer-{}", std::process::id()), 20);
-    assert!(client.request("Get-Date", false).is_some());
+    let mut trace = Trace::new(&client);
+    let reply = client.request_traced("Get-Date", false, &mut trace);
+    assert!(reply.is_some(), "冷起動の要求\n{}", trace.report());
     assert_eq!(client.peer_matches(&client.own_account()), Some(true));
     assert_eq!(client.peer_matches("S-1-5-21-1-2-3-9999"), Some(false));
     assert_eq!(client.peer_matches("9999999"), Some(false));

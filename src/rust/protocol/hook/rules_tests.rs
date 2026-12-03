@@ -12,10 +12,15 @@ const CONFIG: &str = r"C:\fixture\config.json";
 fn shared() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
+        // 冷起動を行う他のテスト（tests.rs）と同時に pwsh を起動しない
+        let _lock = super::powershell::cold_lock();
         let client = Client::with_idle(&format!("test-{}", std::process::id()), 30);
+        let mut trace = super::powershell::Trace::new(&client);
+        let reply = client.request_traced("Get-Date", false, &mut trace);
         assert!(
-            client.request("Get-Date", false).is_some(),
-            "pwsh の常駐を起動できない"
+            reply.is_some(),
+            "pwsh の常駐を起動できない\n{}",
+            trace.report()
         );
         client
     })

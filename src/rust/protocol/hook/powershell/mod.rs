@@ -9,6 +9,8 @@ mod peer;
 mod tests;
 
 pub use client::Client;
+#[cfg(test)]
+pub use client::{Trace, cold_lock};
 
 use super::command::check_command;
 use super::model::{

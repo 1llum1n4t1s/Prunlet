@@ -77,35 +77,54 @@ impl Client {
 
     /// 要求を送って応答の1行を返す。常駐が無ければ起動する。期限内に得られなければ None
     pub fn request(&self, code: &str, sentinel: bool) -> Option<String> {
+        self.run(code, sentinel, None)
+    }
+
+    /// テスト用: `request` と同じ動作で、試行ごとの経過を `trace` へ記録する
+    #[cfg(test)]
+    pub fn request_traced(&self, code: &str, sentinel: bool, trace: &mut Trace) -> Option<String> {
+        self.run(code, sentinel, Some(trace))
+    }
+
+    fn run(&self, code: &str, sentinel: bool, mut trace: Option<&mut Trace>) -> Option<String> {
         let line = format!("{}\n", serde_json::json!({"code": code, "sent": sentinel}));
         let start = Instant::now();
         let mut spawned_at: Option<Instant> = None;
         while start.elapsed() < TOTAL {
-            match self.attempt(&line, TOTAL - start.elapsed()) {
+            match self.attempt(&line, TOTAL - start.elapsed(), &mut trace) {
                 Attempt::Reply(r) => return Some(r),
                 Attempt::Failed => return None,
                 Attempt::Absent => {
                     let at = *spawned_at.get_or_insert_with(|| {
-                        self.spawn();
+                        self.spawn(&mut trace);
                         Instant::now()
                     });
                     if at.elapsed() > CONNECT {
+                        note(&mut trace, || "CONNECT の期限切れ".into());
                         return None;
                     }
                 }
-                Attempt::Busy => {}
+                Attempt::Busy => note(&mut trace, || "connect: busy".into()),
             }
             std::thread::sleep(RETRY);
         }
+        note(&mut trace, || "TOTAL の期限切れ".into());
         None
     }
 
     /// pwsh を切り離して起動する。標準入出力は null。起動できなくても、接続の期限切れとして扱う
-    fn spawn(&self) {
+    fn spawn(&self, trace: &mut Option<&mut Trace>) {
         let mut cmd = self.command();
         detach(&mut cmd);
+        if let Some(t) = trace.as_deref_mut() {
+            t.redirect_stderr(&mut cmd);
+        }
         let _guard = StdHandlesPrivate::new();
-        let _ = cmd.spawn();
+        let began = Instant::now();
+        let result = cmd.spawn();
+        if let Some(t) = trace.as_deref_mut() {
+            t.spawned(result, began.elapsed());
+        }
     }
 
     /// 常駐の起動コマンド。作業フォルダーは固定の場所にし、フック起動時の作業フォルダーを常駐が握り続けて削除・改名を妨げないようにする
@@ -128,13 +147,19 @@ impl Client {
     }
 
     /// 接続できて、相手が自分と同じアカウントのプロセスのときだけ接続を返す。確認できなければ偽サーバーとして失敗にする
-    fn connect_verified(&self) -> Result<Stream, Attempt> {
-        let stream = connect(&self.pipe)?;
-        if peer::is_account(&stream, &account_id()) {
-            Ok(stream)
-        } else {
-            Err(Attempt::Failed)
-        }
+    fn connect_verified(&self, trace: &mut Option<&mut Trace>) -> Result<Stream, Attempt> {
+        let stream = match connect_io(&self.pipe) {
+            Ok(s) => s,
+            Err(e) => {
+                note(trace, || {
+                    format!("connect: {:?} errno={:?}", e.kind(), e.raw_os_error())
+                });
+                return Err(classify(&e));
+            }
+        };
+        let ok = peer::is_account(&stream, &account_id());
+        note(trace, || format!("connected, peer_ok={ok}"));
+        if ok { Ok(stream) } else { Err(Attempt::Failed) }
     }
 
     /// テスト用: 接続して、相手のアカウントが `expected` かを返す（接続できなければ None）
@@ -160,8 +185,8 @@ impl Client {
         account_id()
     }
 
-    fn attempt(&self, line: &str, left: Duration) -> Attempt {
-        let stream = match self.connect_verified() {
+    fn attempt(&self, line: &str, left: Duration, trace: &mut Option<&mut Trace>) -> Attempt {
+        let stream = match self.connect_verified(trace) {
             Ok(s) => s,
             Err(kind) => return kind,
         };
@@ -172,10 +197,156 @@ impl Client {
             let _ = tx.send(exchange(stream, &data));
         });
         match rx.recv_timeout(REQUEST.min(left)) {
-            Ok(Some(reply)) => Attempt::Reply(reply),
-            _ => Attempt::Failed,
+            Ok(Some(reply)) => {
+                note(trace, || "exchange: 応答あり".into());
+                Attempt::Reply(reply)
+            }
+            Ok(None) => {
+                note(trace, || "exchange: EOF または入出力エラー".into());
+                Attempt::Failed
+            }
+            Err(_) => {
+                note(trace, || "exchange: REQUEST の期限切れ".into());
+                Attempt::Failed
+            }
         }
     }
+}
+
+/// 記録先があるときだけ文を作って記録する（本番では記録先が無い）
+fn note(trace: &mut Option<&mut Trace>, text: impl FnOnce() -> String) {
+    if let Some(t) = trace.as_deref_mut() {
+        t.note(text());
+    }
+}
+
+/// 本番では使わない記録先（`request` は None を渡す）
+#[cfg(not(test))]
+#[allow(dead_code)]
+pub struct Trace;
+
+#[cfg(not(test))]
+impl Trace {
+    fn note(&mut self, _: String) {}
+    fn redirect_stderr(&mut self, _: &mut Command) {}
+    fn spawned(&mut self, _: std::io::Result<std::process::Child>, _: Duration) {}
+}
+
+/// テスト用: 要求の試行ごとの経過と、起動した子・ソケットの状態を残し、失敗の診断文にする
+#[cfg(test)]
+pub struct Trace {
+    start: Instant,
+    lines: Vec<String>,
+    child: Option<std::process::Child>,
+    err_path: Option<std::path::PathBuf>,
+    socket: std::path::PathBuf,
+    program: String,
+}
+
+#[cfg(test)]
+impl Trace {
+    pub fn new(client: &Client) -> Trace {
+        Trace {
+            start: Instant::now(),
+            lines: Vec::new(),
+            child: None,
+            err_path: None,
+            socket: socket_path(&client.pipe),
+            program: client.program.clone(),
+        }
+    }
+
+    fn note(&mut self, text: String) {
+        self.lines
+            .push(format!("[{}ms] {text}", self.start.elapsed().as_millis()));
+    }
+
+    /// 子の stderr を TMPDIR 内のファイルへ向ける（Unix のみ。Windows は null のまま）
+    fn redirect_stderr(&mut self, cmd: &mut Command) {
+        #[cfg(unix)]
+        {
+            let path = std::env::temp_dir().join(format!(
+                "psast-trace-{}-{}.err",
+                std::process::id(),
+                self.start.elapsed().as_nanos()
+            ));
+            if let Ok(file) = std::fs::File::create(&path) {
+                cmd.stderr(Stdio::from(file));
+                self.err_path = Some(path);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = cmd;
+    }
+
+    fn spawned(&mut self, result: std::io::Result<std::process::Child>, took: Duration) {
+        match result {
+            Ok(child) => {
+                self.note(format!("spawn: ok pid={} took={took:?}", child.id()));
+                self.child = Some(child);
+            }
+            Err(e) => self.note(format!("spawn: error {e} took={took:?}")),
+        }
+    }
+
+    /// 試行の記録だけ（pwsh を起動しない）
+    #[cfg(unix)]
+    pub fn lines(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// 記録・子の終了状態・stderr の末尾・ソケットの有無・pwsh の版と所要時間をまとめる
+    pub fn report(&mut self) -> String {
+        let mut out = self.lines.join("\n");
+        let child = self
+            .child
+            .as_mut()
+            .map(|c| format!("pid={} try_wait={:?}", c.id(), c.try_wait()))
+            .unwrap_or_else(|| "起動していない".into());
+        out.push_str(&format!("\nchild: {child}"));
+        let tail = self
+            .err_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| String::from_utf8_lossy(&b[b.len().saturating_sub(2000)..]).into_owned());
+        out.push_str(&format!("\nstderr tail: {tail:?}"));
+        out.push_str(&format!(
+            "\nsocket {:?} exists={}",
+            self.socket,
+            self.socket.exists()
+        ));
+        let began = Instant::now();
+        let version = Command::new(&self.program)
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$PSVersionTable.PSVersion.ToString()",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        out.push_str(&format!(
+            "\npwsh version probe: {version:?} took={:?}",
+            began.elapsed()
+        ));
+        out
+    }
+}
+
+#[cfg(test)]
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if let Some(p) = &self.err_path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// テスト用: 冷起動を行うテスト同士を直列にするロック。poison したら取り直す
+#[cfg(test)]
+pub fn cold_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn exchange(mut stream: Stream, data: &str) -> Option<String> {
@@ -289,33 +460,57 @@ fn detach(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-#[cfg(windows)]
+/// テストの診断用: 接続先のパス
+#[cfg(all(test, windows))]
+fn socket_path(pipe: &str) -> std::path::PathBuf {
+    format!(r"\\.\pipe\{pipe}").into()
+}
+
+/// .NET の名前付きパイプは Unix では一時フォルダーの CoreFxPipe_<名前> のソケットになる
+#[cfg(unix)]
+fn socket_path(pipe: &str) -> std::path::PathBuf {
+    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&dir).join(format!("CoreFxPipe_{pipe}"))
+}
+
+#[cfg(test)]
 fn connect(pipe: &str) -> Result<Stream, Attempt> {
-    const FILE_NOT_FOUND: i32 = 2;
-    const PIPE_BUSY: i32 = 231;
-    const NO_DATA: i32 = 232;
+    connect_io(pipe).map_err(|e| classify(&e))
+}
+
+#[cfg(windows)]
+fn connect_io(pipe: &str) -> std::io::Result<Stream> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(format!(r"\\.\pipe\{pipe}"))
-        .map_err(|e| match e.raw_os_error() {
-            Some(FILE_NOT_FOUND) => Attempt::Absent,
-            Some(PIPE_BUSY | NO_DATA) => Attempt::Busy,
-            _ => Attempt::Failed,
-        })
+}
+
+#[cfg(windows)]
+fn classify(e: &std::io::Error) -> Attempt {
+    const FILE_NOT_FOUND: i32 = 2;
+    const PIPE_BUSY: i32 = 231;
+    const NO_DATA: i32 = 232;
+    match e.raw_os_error() {
+        Some(FILE_NOT_FOUND) => Attempt::Absent,
+        Some(PIPE_BUSY | NO_DATA) => Attempt::Busy,
+        _ => Attempt::Failed,
+    }
 }
 
 #[cfg(unix)]
-fn connect(pipe: &str) -> Result<Stream, Attempt> {
+fn connect_io(pipe: &str) -> std::io::Result<Stream> {
+    Stream::connect(socket_path(pipe))
+}
+
+#[cfg(unix)]
+fn classify(e: &std::io::Error) -> Attempt {
     use std::io::ErrorKind;
-    // .NET の名前付きパイプは Unix では一時フォルダーの CoreFxPipe_<名前> のソケットになる
-    let dir = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-    let path = std::path::Path::new(&dir).join(format!("CoreFxPipe_{pipe}"));
-    Stream::connect(path).map_err(|e| match e.kind() {
+    match e.kind() {
         // idle終了した常駐はソケットのファイルを残すため、接続拒否は未起動として扱う。
         // 新しく起動したpwshの.NETは古いソケットを消してからbindするので、再起動できる
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => Attempt::Absent,
         ErrorKind::WouldBlock => Attempt::Busy,
         _ => Attempt::Failed,
-    })
+    }
 }
