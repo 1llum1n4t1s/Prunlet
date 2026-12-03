@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.64 - 2026-12-03
+
+- 削除判定フックで、Git Bashの`start`を`cmd`の`start`文として読み、全引数を`cmd`本文として検査するようにした。`start cmd //c del x`などは拒否する（1.0.60で許可していた`start '' cmd /c del x`も拒否に戻した）。URLの`%`や動的な引数を含む`start`も拒否される。
+- `xargs`で、静的な標準入力の語を実行先の引数へ足した形（区切り方・`-0`・`-I`を含む）も検査し、標準入力が動的な場合や`-a`で`sh -c`・`cmd //c`・`start`などの本文を取る実行先へ渡す形は拒否するようにした。
+- 規則C8を追加し、`COMSPEC`を`cmd`以外へ書き換える形（前置代入・`export`・`env`・`read`・`mapfile`・`printf -v`・`declare -n`・動的な`declare`・`for`）を拒否するようにした。
+- フックの起動ごとに計時を設定ファイルと同じフォルダーの曜日別`.prunlet-hook-timing.*.jsonl`へ記録するようにした（コマンド本文は記録しない）。判定の期限9秒をフックの入口から数えるようにした。
+
 ## 1.0.63 - 2026-12-03
 
 - 削除判定フックの規則S7（固定形以外の`Start-Process -Verb RunAs`を拒否）に例外E1を加えた。本人が管理者権限で`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`（REG_MULTI_SZ）に登録した絶対パスの`.exe`だけ、引数なしの静的な形（任意で`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`）で管理者起動を許可する。シェル・インタープリター・Prunlet自身・`Windows`配下は登録しても無効で、`-ArgumentList`・リダイレクト・資格情報・環境の指定は拒否する。Bash・cmdから入れ子で起動するpwshは`-NoProfile`付きのときだけ許可する。登録の手順と残るリスクは`docs/integration.md`に書いた。
