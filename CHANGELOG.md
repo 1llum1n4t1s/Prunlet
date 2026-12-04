@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- 削除判定フックで、管理者起動の固定形（インストール済みCLIを`cmd.exe`経由で`-Verb RunAs`起動する形）の本文に`{`・`}`を許可した。GUIDを含むレジストリキーを管理者権限で削除できる。メタ文字・二重引用符・非ASCIIは引き続き拒否する。
+- 規則S1（PowerShellの構文エラー）の拒否文に、構文を直すか`.ps1`へまとめるよう促す案内を足した。規則S7（昇格`Start-Process`）の拒否文に、許可される2つの形と、それ以外の昇格は本人に頼むべきことの説明を足した。判定は変えていない。
+
 ## 1.1.1 - 2026-12-04
 
 - 削除判定フックの例外E1（`HKLM\SOFTWARE\Prunlet\Hook`の`ElevatedExecutables`に登録した`.exe`だけ管理者起動を許可）を廃止し、E2に置き換えた。WindowsのPowerShellツールの本文では、静的な絶対パスの`.exe`への`Start-Process -Verb RunAs`を登録なしで許可する（任意で`-Wait`・`-PassThru`・`-WindowStyle`・`-WorkingDirectory`）。シェル・インタープリター・Prunlet自身・`Windows`配下は対象外で、`-ArgumentList`・リダイレクト・動的な値は引き続きS7で拒否する。レジストリの登録は読まなくなった。
