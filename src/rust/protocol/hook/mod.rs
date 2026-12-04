@@ -463,10 +463,17 @@ fn rejection_text(reason: &Reason, cli: &Path, config: &Path) -> String {
         text.push_str(setup_hint(cli));
         return text;
     }
+    // 昇格起動（S7）の拒否は、許可される形を先に示す。判定は変えず案内だけを足す。
+    if reason.category == cat::PS_ELEVATE {
+        text.push_str(ELEVATION_GUIDANCE);
+    }
     text.push_str(&deletion_guidance(&executable, &config));
     text.push_str(setup_hint(cli));
     text
 }
+
+/// 昇格起動（S7）の拒否に添える、許可される形の説明（仕様は `powershell/admin.rs`）
+const ELEVATION_GUIDANCE: &str = " Elevated Start-Process (-Verb) is allowed only in two forms: (1) the fixed administrator launch of the installed Prunlet CLI: cmd.exe with a single-quoted -ArgumentList of the form /d /c \"\"<CLI>\" --config \"<config>\" <args>[ > <absolute .json> 2>&1]\" using the same --config as the installed CLI, with only letters, digits and the characters _ . : \\ space = - { } (braces are for GUID key names), or (2) only in the Windows PowerShell tool, a static absolute path to a .exe outside any \\Windows\\ folder, that is not a shell or interpreter, not Prunlet itself and not python*/prunlet*, with -Verb RunAs (optionally -Wait, -PassThru, -WindowStyle, -WorkingDirectory). Elevating cmd other than form (1), pwsh, powershell or scripts is not allowed; ask the user to do that step themselves.";
 
 /// 検査の限界による拒否に添える短い案内
 fn inspection_limit_text(reason: &Reason, executable: &str, config: &str) -> String {
@@ -476,6 +483,14 @@ fn inspection_limit_text(reason: &Reason, executable: &str, config: &str) -> Str
         cli_quote(executable),
         cli_quote(config)
     ));
+    // PowerShell 自身の構文エラー・予約文字（S1）は、原因と直し方を添える。
+    // 期限切れ・panic（P1）も SYNTAX+PowerShell になるため、規則 S1 だけに限る。
+    if reason.category == cat::SYNTAX
+        && reason.rule == "S1"
+        && reason.interp == Interp::PowerShell
+    {
+        text.push_str(" The PowerShell parser itself reported a syntax error in this text (for example an unbalanced quote or an unexpected token), or the text contains the reserved character U+E000; fix the syntax, or put the logic in a .ps1 file.");
+    }
     // CMD の拒否は、cmd.exeが読み直す文字列を保守的に読む規則による。直し方を添える。
     if matches!(reason.category, cat::CMD_META | cat::REINTERPRET) {
         text.push_str(" This rejection comes from the CMD interpretation rules, which accept only simple forms of text that cmd.exe re-reads (nested cmd /c, for /f command sets, start, .bat/.cmd files). Keep deletions on the Prunlet CLI and run other Windows operations from PowerShell (the PowerShell tool, or exec_command with shell=pwsh).");
@@ -587,6 +602,49 @@ mod mode_tests {
 
     fn pick(shell: &str, windows: bool, found: bool) -> Mode {
         mode_with("exec_command", Some(shell), windows, &|_| found)
+    }
+
+    /// S1（PowerShell）と S7 の拒否文に案内が付き、先頭は `Reason::message()` のまま
+    #[test]
+    fn rejection_text_explains_powershell_syntax_and_elevation() {
+        let reason_of = |category, rule, interp| Reason {
+            category,
+            rule,
+            token: "x".to_string(),
+            interp,
+            node: String::new(),
+        };
+        let (cli, config) = (Path::new("prunlet"), Path::new("config.json"));
+        let syntax = "The PowerShell parser itself reported a syntax error";
+        let elevation = "Elevated Start-Process (-Verb) is allowed only in two forms";
+
+        let reason = |category, interp| reason_of(category, "S1", interp);
+
+        let s1 = reason(cat::SYNTAX, Interp::PowerShell);
+        let text = rejection_text(&s1, cli, config);
+        assert!(text.starts_with(&s1.message()));
+        assert!(text.contains(syntax));
+        assert!(!text.contains(elevation));
+
+        let posix = reason(cat::SYNTAX, Interp::Posix);
+        let text = rejection_text(&posix, cli, config);
+        assert!(text.starts_with(&posix.message()));
+        assert!(!text.contains(syntax));
+
+        // 期限切れ・panic（P1）は SYNTAX+PowerShell でも構文エラーの案内を付けない
+        let p1 = reason_of(cat::SYNTAX, "P1", Interp::PowerShell);
+        let text = rejection_text(&p1, cli, config);
+        assert!(text.starts_with(&p1.message()));
+        assert!(!text.contains(syntax));
+
+        let s7 = reason(cat::PS_ELEVATE, Interp::PowerShell);
+        let text = rejection_text(&s7, cli, config);
+        assert!(text.starts_with(&s7.message()));
+        assert!(text.contains(elevation));
+        assert!(!text.contains(syntax));
+        if cfg!(windows) {
+            assert!(text.contains("registry-delete"));
+        }
     }
 
     /// 見つかるなら POSIX、見つからなければ CMD（Windows）。パス付き・拡張子付きの名前も同じ

@@ -338,7 +338,8 @@ fn admin_arguments(arguments: &str, cli: &str, config: &str) -> bool {
     !body.is_empty()
         && body.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'_' | b'.' | b':' | b'\\' | b' ' | b'=' | b'-')
+                // `{` `}` は GUID のレジストリキー名用。cmd.exe では演算子・引用・展開のいずれでもなく、本文としては無害
+                || matches!(b, b'_' | b'.' | b':' | b'\\' | b' ' | b'=' | b'-' | b'{' | b'}')
         })
 }
 

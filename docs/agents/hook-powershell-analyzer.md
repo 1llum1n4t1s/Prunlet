@@ -30,6 +30,8 @@ PowerShell本文の判定。実装は`src/rust/protocol/hook/powershell/`（`ana
 | S11 | 解析器が使えない |
 | W4 | 動的な値が単引用の定数の中だけなら許可 |
 
+S1（PowerShell系統）とS7の拒否文には、判定と`Reason::message()`を変えずに、原因と許可される形・書き換え方の補足を足す（`mod.rs`の`rejection_text`・`inspection_limit_text`）。
+
 ## 別名・関数の書き換え（G1、`guard.rs`）
 
 本人決定（a）により静的な形だけを拒否する。行idは`rules.json`の`alias_path_*`。
